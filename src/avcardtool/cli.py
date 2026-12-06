@@ -1250,10 +1250,13 @@ def navdata_download(ctx, aircraft: int, device: Optional[int], series: Optional
                            + (f" Fetched {len(license_entries)} license file(s)." if license_entries else ""))
             except Exception as e:
                 click.echo(f"    Warning: unlock failed ({e}) — attempting download anyway.")
-            if mismatched and not license_entries:
+            all_files, dropped = _drop_foreign_taws(all_files, mismatched, license_entries)
+            if not all_files:
                 click.echo("    " + _missing_licenses_message(
                     f"{avdb.name} {target.name}", dev.name, mismatched), err=True)
                 continue
+            for f, t in dropped:
+                click.echo(f"    Skipping {f.file_name}: header type 0x{t:04X} is another avionics family")
 
             for db_file in all_files:
                 def _progress(done: int, total: int, name: str = db_file.file_name) -> None:
@@ -1800,6 +1803,25 @@ def _taw_header_mismatches(api, files: list, target_db_type: Optional[int]) -> l
         if header_type is not None and header_type != target_db_type:
             out.append((f, header_type))
     return out
+
+
+def _drop_foreign_taws(files: list, mismatched: list, license_entries: list) -> tuple:
+    """
+    The files to install for one issue, given its header mismatches: (files, dropped).
+
+    A TAW for another avionics family is installed only with the unlock's license
+    files (a GTN's 'jg600a-*'). Without them it is left out when the issue still
+    has a TAW for the card's own family: Garmin's 2612 list for a G3X Touch has
+    both 'jg3xtva-*' (the card's) and 'jg3xa-*' (header 0x02EA). dropped is []
+    when nothing is left out; files is [] when no TAW for this card remains.
+    """
+    if not mismatched or license_entries:
+        return files, []
+    foreign = {id(f) for f, _t in mismatched}
+    keep = [f for f in files if id(f) not in foreign]
+    if not any(f.file_name.lower().endswith(".taw") for f in keep):
+        return [], mismatched
+    return keep, mismatched
 
 
 def _unlock_filenames(unlock_resp: dict) -> dict:
@@ -2887,31 +2909,30 @@ def _navdata_auto_update_impl(ctx, device: Optional[Path]) -> None:
     issues: list = []  # (severity, message) pairs collected for end-of-run summary
 
     for card in cards:
-        if not card.mount_point:
-            _log.info(f"Skipping {card.device_path}: not mounted")
-            continue
-
         blocked = _navdata_block_reason(cfg, card.volume_id)
         if blocked:
-            _log.info(f"Skipping {card.mount_point}: {blocked}")
+            _log.info(f"Skipping {card.mount_point or card.device_path}: {blocked}")
             continue
 
-        # udisks2 sometimes auto-mounts FAT volumes read-only (e.g. dirty bit).
-        # Ensure we have read-write access before attempting any writes.
+        # udisks2 sometimes auto-mounts FAT volumes read-only (e.g. dirty bit),
+        # and a headless Pi doesn't auto-mount at all: mount the card ourselves
+        # (as the firmware step does) and unmount it again at the end.
         # A dry run only reads, so it uses the existing mount as-is.
         from avcardtool.core import resolve_device_mount_point
         from avcardtool.core.utils import _is_mounted_readonly
-        if dry_run:
+        if dry_run and card.mount_point:
             mount = Path(card.mount_point)
         else:
-            was_readonly = _is_mounted_readonly(Path(card.device_path))
+            was_unmounted = not card.mount_point
+            was_readonly = not dry_run and _is_mounted_readonly(Path(card.device_path))
             try:
-                mount = resolve_device_mount_point(Path(card.device_path), readonly=False)
+                mount = resolve_device_mount_point(Path(card.device_path), readonly=dry_run)
             except RuntimeError as e:
-                _log.error(f"  Could not get read-write mount for {card.device_path}: {e}")
+                _log.error(f"  Could not mount {card.device_path}"
+                           f"{'' if dry_run else ' read-write'}: {e}")
                 issues.append(("ERROR", f"Mount failed for {card.device_path}: {e}"))
                 continue
-            if was_readonly:
+            if (was_unmounted or was_readonly) and str(mount) != _we_mounted:
                 _we_remounted.append(str(mount))
 
         _log.info(f"Processing card: {mount}  serial={card.volume_id}")
@@ -2926,10 +2947,10 @@ def _navdata_auto_update_impl(ctx, device: Optional[Path]) -> None:
         }
         target_db_type = _resolve_target_db_type(mount, mock_manifest)
         if target_db_type is None:
-            _log.warning(
-                f"  Cannot determine avionics for {mount}. "
-                f"Create avionics.txt with one of: {list(device_type_map.keys())}"
-            )
+            msg = (f"Cannot determine avionics for {mount} (volume {card.volume_id}). "
+                   f"Create avionics.txt with one of: {list(device_type_map.keys())}")
+            _log.warning(f"  {msg}")
+            issues.append(("WARNING", msg))
             continue
 
         target_dev = next(
@@ -2946,7 +2967,14 @@ def _navdata_auto_update_impl(ctx, device: Optional[Path]) -> None:
                     f"— using card's declared db_type 0x{target_db_type:04X}"
                 )
             else:
-                _log.warning(f"  db_type=0x{target_db_type:04X} matched no registered device — skipping")
+                # A garbage feat_unlk.dat (a damaged card) lands here too: say so
+                # in the summary instead of reporting the run as a clean success.
+                msg = (f"Card {mount} (volume {card.volume_id}): db_type=0x{target_db_type:04X} "
+                       f"matched none of this aircraft's avionics {list(device_type_map.keys())}"
+                       f" — not updated. Its feat_unlk.dat may be damaged; create avionics.txt "
+                       f"naming its avionics, or check the card")
+                _log.warning(f"  {msg}")
+                issues.append(("WARNING", msg))
                 continue
 
         _log.info(f"  Avionics: {target_dev.name}")
@@ -3157,7 +3185,11 @@ def _navdata_auto_update_impl(ctx, device: Optional[Path]) -> None:
                 msg = f"Unlock failed for {cache_key}: {e}"
                 _log.warning(f"  {msg}")
                 issues.append(("WARNING", msg))
-            if mismatched and not license_entries:
+            card_files, dropped = _drop_foreign_taws(card_files, mismatched, license_entries)
+            for f, t in (dropped if card_files else []):
+                _log.info(f"  Skipping {f.file_name}: header type 0x{t:04X} is another "
+                          f"avionics family (this card is 0x{target_db_type:04X})")
+            if not card_files:
                 msg = _missing_licenses_message(
                     f"{avdb.name} {issue.name}", target_dev.name, mismatched)
                 _log.error(f"  {msg}")
@@ -3888,7 +3920,10 @@ def navdata_update(ctx, device: Optional[Path], aircraft: int, yes: bool):
                            + (f" Fetched {len(license_entries)} license file(s)." if license_entries else ""))
             except Exception as e:
                 click.echo(f"    Warning: unlock failed ({e}) — attempting download anyway.", err=True)
-            if mismatched and not license_entries:
+            dl_files, dropped = _drop_foreign_taws(dl_files, mismatched, license_entries)
+            for f, t in (dropped if dl_files else []):
+                click.echo(f"    Skipping {f.file_name}: header type 0x{t:04X} is another avionics family")
+            if not dl_files:
                 click.echo("    " + _missing_licenses_message(
                     f"{avdb.name} {issue.name}", target_dev.name, mismatched), err=True)
                 _release_dl_slot(cache_dir, dl_cache_key, [], {}, dl_removable,

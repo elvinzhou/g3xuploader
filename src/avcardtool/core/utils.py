@@ -236,17 +236,30 @@ def mount_device(device_path: Path, mount_point: Optional[Path] = None, readonly
         if m:
             return Path(m.group(1))
         logger.warning(f"udisksctl mount succeeded but could not parse mount point from: {result.stdout.strip()!r}")
-    else:
+    udisks_error = (result.stderr or result.stdout).strip()
+    if result.returncode != 0:
         logger.warning(
-            f"udisksctl mount failed for {device_path} (rc={result.returncode}): "
-            f"{(result.stderr or result.stdout).strip()}"
+            f"udisksctl mount failed for {device_path} (rc={result.returncode}): {udisks_error}"
         )
+        # Another job (the flight-log processor starts on the same insert) or
+        # udisks2's own automount may have mounted it meanwhile.
+        existing = get_mount_point(device_path)
+        if existing and (readonly or not _is_mounted_readonly(device_path)):
+            return Path(existing)
 
     # Fallback: direct mount (requires root / appropriate permissions)
     if mount_point is None:
         mount_point = Path(f"/media/{device_path.name}")
 
-    mount_point.mkdir(parents=True, exist_ok=True)
+    try:
+        mount_point.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        # A service user can't create mount points (and /media may be read-only
+        # under ProtectSystem): report it as a mount failure, not a crash.
+        raise RuntimeError(
+            f"Failed to mount {device_path}: udisksctl: {udisks_error or 'no output'}; "
+            f"cannot create {mount_point}: {e}"
+        ) from e
 
     mount_cmd = ['mount']
     if readonly:
