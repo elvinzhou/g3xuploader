@@ -194,6 +194,8 @@ New top-level `notifications` section in `config.json`, with a
     "firmware_card_written": true,
     "firmware_update_failed": true,
     "firmware_confirm_needed": true,
+    "card_safe_to_remove": true,
+    "card_do_not_remove": true,
     "garmin_auth_expired": true,
     "processing_error": true
   },

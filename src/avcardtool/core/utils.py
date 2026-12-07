@@ -232,7 +232,7 @@ def mount_device(device_path: Path, mount_point: Optional[Path] = None, readonly
     if result.returncode == 0:
         # Output: "Mounted /dev/sde1 at /media/user/LABEL."
         import re
-        m = re.search(r'at\s+(\S+?)\.?$', result.stdout.strip())
+        m = re.search(r' at (/.+?)\.?$', result.stdout.strip())   # labels may contain spaces
         if m:
             return Path(m.group(1))
         logger.warning(f"udisksctl mount succeeded but could not parse mount point from: {result.stdout.strip()!r}")
@@ -286,16 +286,22 @@ def unmount_device(mount_point: Path) -> None:
     Raises:
         RuntimeError: If unmount fails
     """
-    errors = []
-
+    # --mountpoint, not --target: for a path that is no longer a mount point
+    # --target reports the filesystem containing it, i.e. the system disk.
     source = subprocess.run(
-        ['findmnt', '-n', '-o', 'SOURCE', '--target', str(mount_point)],
+        ['findmnt', '-n', '-o', 'SOURCE', '--mountpoint', str(mount_point)],
         capture_output=True, text=True, check=False,
     )
     device = _first_line(source.stdout) if source.returncode == 0 else ""
-    if device.startswith('/dev/'):
+    unmount_block_device(Path(device) if device.startswith('/dev/') else None, mount_point)
+
+
+def unmount_block_device(device: Optional[Path], mount_point: Path) -> None:
+    """Unmount ``device`` from ``mount_point`` (one attempt, never lazy or forced). Raises RuntimeError."""
+    errors = []
+    if device is not None:
         result = subprocess.run(
-            ['udisksctl', 'unmount', '--block-device', device],
+            ['udisksctl', 'unmount', '--block-device', str(device)],
             capture_output=True,
             text=True
         )

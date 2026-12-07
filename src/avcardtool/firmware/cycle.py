@@ -191,13 +191,16 @@ def send_due_notifications(cfg, state: FirmwareState, notify_manager, log, now: 
 # ---------------------------------------------------------------------------
 
 def run_cycle(cfg, product: Product, pkg: PreparedPackage, mount: Path, serial: str,
-              state: FirmwareState, notify_manager, log, resume: bool = False) -> int:
+              state: FirmwareState, notify_manager, log, resume: bool = False,
+              send: bool = True) -> int:
     """
     Wipe the card and write the loader image. ``mount`` must be writable.
 
     The package is verified and the identity files backed up before anything is
     erased, and "pending" is saved before the erase, so a crash leaves navdata
     blocked and the cycle resumable. Raises FirmwareError.
+    With send=False the caller sends the confirm request (send_due_notifications) once
+    the card is unmounted.
     """
     verify_package(pkg)
     baseline = state.installed_version(serial, product.key)
@@ -211,5 +214,6 @@ def run_cycle(cfg, product: Product, pkg: PreparedPackage, mount: Path, serial: 
                     "firmware cycle on the database card", installed_version=baseline,
                     copy=list(pkg.files), erase=True)
     n = apply_plan(plan, pkg)
-    send_confirm_needed(cfg, state, serial, product.key, notify_manager)
+    if send:
+        send_confirm_needed(cfg, state, serial, product.key, notify_manager)
     return n
