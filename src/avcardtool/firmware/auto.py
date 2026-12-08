@@ -10,6 +10,7 @@ import shutil
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+from avcardtool.core.card_access import JOB_NAVDATA, CardAccess, CardRun
 from avcardtool.core.config import FirmwareConfig
 from avcardtool.core.utils import _is_mounted_readonly, resolve_device_mount_point
 from avcardtool.firmware import cycle
@@ -39,7 +40,8 @@ Issue = Tuple[str, str]  # (severity, message), as in navdata auto-update
 
 class MountTracker:
     """
-    Gives read-only access to cards for inspection and read-write access only when
+    Mounts for the interactive 'firmware install' (the unattended run uses CardAccess, which
+    also unmounts cards it did not mount). Gives read-only access to cards for inspection and read-write access only when
     something will be written, and puts every card back the way it was found:
     cards we mounted, and cards we had to remount read-write, are unmounted at the end.
     """
@@ -157,15 +159,22 @@ def _card_label(card, mount: Path) -> str:
 
 
 def run_firmware_auto_update(cfg, device: Optional[Path], log: logging.Logger,
-                             notify_manager, restored: Optional[Set[str]] = None) -> List[Issue]:
+                             notify_manager, restored: Optional[Set[str]] = None,
+                             run: Optional[CardRun] = None) -> List[Issue]:
     """
     Check Garmin, refresh the cache, update qualifying cards. Returns (severity, message) issues.
 
     ``restored``: serials of cards the restore pre-step just handled; no new cycle starts on them.
+    ``run``: the calling command's CardRun; without one this is a command of its own.
     """
     issues: List[Issue] = []
     try:
-        _run(cfg, device, log, notify_manager, issues, restored or set())
+        if run is None:
+            with CardRun(cfg.system.data_dir, JOB_NAVDATA, log, device, dry_run=cfg.system.dry_run,
+                         notifier=lambda: notify_manager) as own_run:
+                _run(cfg, device, log, notify_manager, issues, restored or set(), own_run)
+        else:
+            _run(cfg, device, log, notify_manager, issues, restored or set(), run)
     except Exception as e:  # never let firmware break the caller
         log.exception("Firmware update failed unexpectedly")
         issues.append(("ERROR", f"Unexpected firmware error: {e}"))
@@ -180,7 +189,7 @@ def run_firmware_auto_update(cfg, device: Optional[Path], log: logging.Logger,
 
 
 def _run(cfg, device: Optional[Path], log: logging.Logger, notify_manager, issues: List[Issue],
-         restored: Set[str]) -> None:
+         restored: Set[str], run: CardRun) -> None:
     fw: FirmwareConfig = getattr(cfg, "firmware", None) or FirmwareConfig()
     if not fw.enabled:
         return
@@ -219,18 +228,33 @@ def _run(cfg, device: Optional[Path], log: logging.Logger, notify_manager, issue
         log.info("Firmware: no SD cards found.")
         return
 
-    mounts = MountTracker(detector, log)
-    try:
-        for card in cards:
-            _process_card(cfg, card, packages, mounts, notify_manager, log, issues, dry_run,
-                          state, restored)
-    finally:
-        mounts.release()
+    # Sent once the card is unmounted: events, and (serial, product key) confirm requests.
+    written: list = []
+    for card in run.free_first(cards):
+        used = run.card(card.device_path, (card.volume_id or "").strip())
+        try:
+            with used.access(issues) as access:
+                # Read again: the state may have changed while another job had the card.
+                _process_card(cfg, card, packages, access, written, log, issues, dry_run,
+                              FirmwareState(data_dir), restored)
+        except Exception as e:      # this card only; the others still get their turn
+            msg = f"Firmware step failed for {card.device_path}: {e}"
+            log.error(msg)
+            issues.append(("ERROR", msg))
+            used.problem(msg)
+        # The card is unmounted: sending mail can take its time now.
+        while written and notify_manager:
+            item = written.pop(0)
+            if isinstance(item, tuple):
+                cycle.send_confirm_needed(cfg, FirmwareState(data_dir), item[0], item[1], notify_manager)
+            else:
+                notify_manager.notify(item)
+        written.clear()
 
 
-def _handle_cycle(cfg, product: Product, pkg: PreparedPackage, decision, card, dev: Path, mount: Path,
-                  serial: str, mounts: MountTracker, state: FirmwareState, notify_manager,
-                  log: logging.Logger, issues: List[Issue], dry_run: bool) -> None:
+def _handle_cycle(cfg, product: Product, pkg: PreparedPackage, decision, card, mount: Path,
+                  serial: str, access: CardAccess, state: FirmwareState,
+                  log: logging.Logger, issues: List[Issue], dry_run: bool, written: list) -> None:
     """One-card cycle step for a database card (start, resume or just report)."""
     log.info(f"  {product.name} {pkg.version}: {decision.action} — {decision.reason}")
     if decision.action == "adopt_baseline":
@@ -255,29 +279,36 @@ def _handle_cycle(cfg, product: Product, pkg: PreparedPackage, decision, card, d
         log.info(f"  DRY RUN {product.name}: would back up the identity files, wipe the card by deleting "
                  f"files, write the {pkg.version} loader and ask for confirmation")
         return
+    access.card.avionics = access.card.avionics or product.name
     try:
-        write_mount = mounts.writable(dev, mount)
-        n = cycle.run_cycle(cfg, product, pkg, write_mount, serial, state, notify_manager, log,
-                            resume=(decision.action == "resume"))
+        write_mount = access.writable()
+        n = cycle.run_cycle(cfg, product, pkg, write_mount, serial, state, None, log,
+                            resume=(decision.action == "resume"), send=False)
+        access.card.done.append(f"{product.name} software {pkg.version}: loader written, the databases were "
+                                f"removed; confirm once it is installed")
+        written.append((serial, product.key))
         log.info(f"  {product.name}: wrote {n} file(s); waiting for the pilot's confirmation")
-    except (FirmwareError, RuntimeError) as e:
+    except (FirmwareError, RuntimeError, OSError) as e:
         msg = f"{product.name} {pkg.version} on {_card_label(card, mount)}: {e}"
         log.error(f"  {msg}")
         issues.append(("ERROR", msg))
+        access.card.problem(msg)
 
 
-def _process_card(cfg, card, packages: Dict[str, PreparedPackage], mounts: MountTracker,
-                  notify_manager, log: logging.Logger, issues: List[Issue], dry_run: bool,
+def _process_card(cfg, card, packages: Dict[str, PreparedPackage], access: CardAccess,
+                  written: list, log: logging.Logger, issues: List[Issue], dry_run: bool,
                   state: Optional[FirmwareState] = None, restored: Optional[Set[str]] = None) -> None:
+    """Update one card inside its locked section; events to send afterwards go to ``written``."""
     from avcardtool.notifications.events import build_firmware_card_written_event
 
     fw: FirmwareConfig = cfg.firmware
     data_dir = Path(cfg.system.data_dir)
     dev = Path(card.device_path)
     try:
-        mount = mounts.inspect(dev, card.mount_point)
+        mount = access.inspect()
     except RuntimeError as e:
         log.warning(f"Firmware: could not mount {dev} to inspect it: {e}")
+        access.card.problem(f"The card could not be read: {e}")
         return
 
     log.info(f"Firmware: inspecting card {_card_label(card, mount)}")
@@ -289,8 +320,8 @@ def _process_card(cfg, card, packages: Dict[str, PreparedPackage], mounts: Mount
             decision = cycle.decide(product, pkg, mount, serial, state, fw, restored or set(),
                                     fresh=getattr(pkg, "fresh", True))
             if decision.action != "n/a":
-                _handle_cycle(cfg, product, pkg, decision, card, dev, mount, serial, mounts, state,
-                              notify_manager, log, issues, dry_run)
+                _handle_cycle(cfg, product, pkg, decision, card, mount, serial, access, state,
+                              log, issues, dry_run, written)
                 continue
         try:
             plan = plan_for_card(product, pkg, mount, remove_after_install=fw.remove_after_install,
@@ -311,79 +342,76 @@ def _process_card(cfg, card, packages: Dict[str, PreparedPackage], mounts: Mount
         return
 
     try:
-        write_mount = mounts.writable(dev, mount)
+        write_mount = access.writable()
     except RuntimeError as e:
         msg = f"Mount failed for {dev}: {e}"
         log.error(f"  {msg}")
         issues.append(("ERROR", msg))
+        access.card.problem(msg)
         return
 
     for product, pkg, plan in plans:
         plan.card = write_mount
         try:
             n = apply_plan(plan, pkg)
-        except FirmwareError as e:
+        except (FirmwareError, OSError) as e:
             msg = f"{product.name} {pkg.version} on {_card_label(card, write_mount)}: {e}"
             log.error(f"  {msg}")
             issues.append(("ERROR", msg))
+            access.card.problem(msg)
             continue
         if plan.action == "cleanup":
             log.info(f"  {product.name}: removed {n} update file(s) from {write_mount}")
+            access.card.done.append(f"{product.name} software: removed the update files it no longer needs")
             continue
         log.info(f"  {product.name}: wrote {n} file(s), version {pkg.version}, to {write_mount}")
-        if notify_manager:
-            notify_manager.notify(build_firmware_card_written_event(
-                product_name=product.name, version=pkg.version,
-                card=_card_label(card, write_mount), file_count=n,
-                next_steps=list(product.next_steps), installed_version=plan.installed_version,
-            ))
+        access.card.done.append(f"{product.name} software {pkg.version} written")
+        written.append(build_firmware_card_written_event(
+            product_name=product.name, version=pkg.version,
+            card=_card_label(card, write_mount), file_count=n,
+            next_steps=list(product.next_steps), installed_version=plan.installed_version,
+        ))
 
 
-def run_restore_pass(cfg, device: Optional[Path], log: logging.Logger) -> Tuple[Optional[MountTracker], Set[str]]:
+def run_restore_pass(cfg, device: Optional[Path], log: logging.Logger, run: CardRun) -> Set[str]:
     """
     Pre-step of the navdata run: for every present card whose firmware cycle was confirmed
     or cancelled, remove the loader files and put the identity files back, so navdata
-    then reinstalls the databases. Never raises.
-
-    Returns (tracker, serials restored). The tracker is NOT released: the caller unmounts
-    after navdata has run, so a card we mounted stays mounted for it.
+    then reinstalls the databases. Never raises. Returns the serials restored.
     """
     restored: Set[str] = set()
-    tracker: Optional[MountTracker] = None
     try:
         data_dir = Path(cfg.system.data_dir)
         state = FirmwareState(data_dir)
         if not state.restore_items():
-            return None, restored
+            return restored
         dry_run = cfg.system.dry_run
         detector = SDCardDetector()
         cards = detector.scan_for_cards()
         if device:
             cards = [c for c in cards if c.device_path == str(device)]
-        tracker = MountTracker(detector, log)
-        for card in cards:
+        for card in run.free_first(cards):
             serial = (card.volume_id or "").strip()
             items = state.restore_items(serial) if serial else []
             if not items:
                 continue
-            dev = Path(card.device_path)
+            used = run.card(card.device_path, serial)
             try:
-                mount = tracker.inspect(dev, card.mount_point)
-            except RuntimeError as e:
-                log.warning(f"Firmware restore: could not mount {dev}: {e}")
-                continue
-            for _s, key, entry in items:
-                try:
-                    if _restore_card(cfg, state, tracker, dev, mount, serial, key, entry, log, dry_run):
-                        restored.add(serial)
-                except Exception as e:
-                    log.error(f"Firmware restore failed: {e}")
+                with used.access() as access:
+                    mount = access.inspect()
+                    state = FirmwareState(data_dir)     # another job may have restored it meanwhile
+                    for _s, key, entry in state.restore_items(serial):
+                        if _restore_card(cfg, state, access, mount, serial, key, entry, log, dry_run):
+                            restored.add(serial)
+            except Exception as e:
+                log.error(f"Firmware restore failed for {card.device_path}: {e}")
+                used.problem(f"Putting the card back after the firmware update failed: {e}")
     except Exception:
         log.exception("Firmware restore pre-step failed")
-    return tracker, restored
+    return restored
 
 
-def _restore_card(cfg, state: FirmwareState, tracker: MountTracker, dev: Path, mount: Path,
+def _restore_card(cfg, state: FirmwareState, access: CardAccess, mount: Path,
                   serial: str, key: str, entry: dict, log: logging.Logger, dry_run: bool) -> bool:
     product = PRODUCTS[key]
     marker = read_loader_marker(mount)
@@ -400,7 +428,7 @@ def _restore_card(cfg, state: FirmwareState, tracker: MountTracker, dev: Path, m
              + (" — would erase it and put the identity files back" if dry_run else ""))
     if dry_run:
         return False
-    wm = tracker.writable(dev, mount)
+    wm = access.writable()
     if has_loader:
         _erase_card_root(wm)
     if backup.is_dir():
@@ -410,6 +438,7 @@ def _restore_card(cfg, state: FirmwareState, tracker: MountTracker, dev: Path, m
     else:
         log.warning("  No backup of the identity files (manual flow): nothing written back; "
                     "avionics.txt may be needed for navdata to recognise this card")
+    access.card.done.append(f"{product.name} loader removed after the software update")
     os.sync()
     state.clear_restore(serial, key)
     state.save()

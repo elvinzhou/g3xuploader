@@ -535,6 +535,83 @@ def auto_process(ctx, path: Path, service: tuple, skip_uploads: bool, force: boo
     - Directory with log files
     - Device path (e.g., /dev/sda1) - will be mounted automatically
     """
+    cfg = ctx.obj['config']
+    if path.is_block_device():
+        _auto_process_card(ctx, path, service, skip_uploads, force)
+    else:
+        _process_flight_logs(ctx, path.resolve(), service, skip_uploads, force)
+
+
+# The files on a card that auto-process reads: flight logs, at the root or in data_log/.
+def _flight_log_candidates(root: Path) -> list:
+    out = []
+    for search_dir in (root / "data_log", root):
+        if search_dir.is_dir():
+            out += [f for f in search_dir.glob("*.csv") if f.is_file()]
+    return out
+
+
+def _auto_process_card(ctx, device: Path, service: tuple, skip_uploads: bool, force: bool) -> None:
+    """
+    auto-process for a block device: copy the flight logs off the card while holding it,
+    unmount it, then analyse and upload the copies (uploads can take minutes, and the
+    card can be pulled as soon as the "safe to remove" email comes).
+    """
+    import shutil
+    from avcardtool.core.card_access import JOB_LOGS, CardRun
+
+    cfg = ctx.obj['config']
+    log = logging.getLogger("avcardtool.auto_process")
+    data_dir = Path(cfg.system.data_dir)
+
+    def fail(message: str) -> None:
+        click.echo(f"Error: {message}", err=True)
+        manager = _notification_manager(cfg)
+        if manager:
+            from avcardtool.notifications.events import build_processing_error_event
+            manager.notify(build_processing_error_event(f"Could not read SD card {device}: {message}"))
+        sys.exit(1)
+
+    with CardRun(data_dir, JOB_LOGS, log, device, dry_run=cfg.system.dry_run,
+                 notifier=lambda: _notification_manager(cfg)) as run:
+        card = run.card(device)
+        staging = data_dir / "cards" / "staging" / f"{device.name}-{run.token}"
+        try:
+            try:
+                with card.access() as access:
+                    mount = access.inspect()
+                    copied = 0
+                    for f in _flight_log_candidates(mount):
+                        dest = staging / f.relative_to(mount)
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(f, dest)
+                        copied += 1
+                    log.info(f"Copied {copied} log file(s) from {mount}")
+            except Exception as e:
+                card.problem(f"The flight logs could not be read: {e}")
+                fail(str(e))
+            if card.unmount_error:
+                card.problem("The flight logs were copied, but the card could not be unmounted.")
+            stats = _process_flight_logs(ctx, staging, service, skip_uploads, force, source=device)
+            if stats:
+                card.aircraft = card.aircraft or stats.get("aircraft")
+                new = stats.get("flights", 0) + stats.get("non_flights", 0)
+                if new:
+                    card.worked = True
+                    card.done.append(f"Flight logs: {stats.get('flights', 0)} new flight(s) and "
+                                     f"{stats.get('non_flights', 0)} other recording(s) read")
+                if stats.get("historical"):
+                    card.worked = True
+                    card.done.append(f"Flight logs: {stats['historical']} existing log(s) marked as already seen")
+                if stats.get("errors"):
+                    card.problem(f"{stats['errors']} flight log(s) could not be read")
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def _process_flight_logs(ctx, path: Path, service: tuple, skip_uploads: bool, force: bool,
+                         source: Optional[Path] = None) -> Optional[dict]:
+    """Analyse and upload the flight logs in ``path`` (a directory). Returns what it did."""
     from avcardtool.flight_data import PROCESSORS, FlightDataAnalyzer
     from avcardtool.flight_data.uploaders import UPLOADERS
     from avcardtool.core import ProcessedFilesDatabase, hash_file
@@ -542,25 +619,7 @@ def auto_process(ctx, path: Path, service: tuple, skip_uploads: bool, force: boo
     cfg = ctx.obj['config']
     dry_run = cfg.system.dry_run
 
-    # Resolve device path → mount point (always read-only: this command
-    # never writes to the card)
-    if path.is_block_device():
-        from avcardtool.core import resolve_device_mount_point
-        try:
-            path = resolve_device_mount_point(path, readonly=True)
-        except RuntimeError as e:
-            click.echo(f"Error: {e}", err=True)
-            manager = _notification_manager(cfg)
-            if manager:
-                from avcardtool.notifications.events import build_processing_error_event
-                manager.notify(build_processing_error_event(
-                    f"Could not mount SD card {path}: {e}"
-                ))
-            sys.exit(1)
-    else:
-        path = path.resolve()
-
-    click.echo(f"Processing: {path}\n")
+    click.echo(f"Processing: {source or path}\n")
     if dry_run:
         click.echo("DRY RUN: no uploads, and processed_files.json / carryd_state.json are not modified\n")
 
@@ -571,23 +630,17 @@ def auto_process(ctx, path: Path, service: tuple, skip_uploads: bool, force: boo
 
     # Find all G3X CSV files
     log_files = []
-    search_dirs = [path / "data_log", path]  # Check data_log folder first
-
-    for search_dir in search_dirs:
-        if not search_dir.exists():
-            continue
-        for csv_file in search_dir.glob("*.csv"):
-            try:
-                with open(csv_file, 'r') as f:
-                    first_line = f.readline()
-                    if first_line.startswith('#airframe_info'):
-                        log_files.append(csv_file)
-            except Exception:
-                pass
+    for csv_file in _flight_log_candidates(path):  # data_log/ first
+        try:
+            with open(csv_file, 'r') as f:
+                if f.readline().startswith('#airframe_info'):
+                    log_files.append(csv_file)
+        except Exception:
+            pass
 
     if not log_files:
         click.echo("No G3X log files found")
-        sys.exit(0)
+        return {}
 
     click.echo(f"Found {len(log_files)} log file(s)\n")
 
@@ -617,7 +670,7 @@ def auto_process(ctx, path: Path, service: tuple, skip_uploads: bool, force: boo
         click.echo("\nDone. Only flights recorded after this point will be uploaded.")
         if dry_run:
             click.echo("(dry run: nothing was saved; use --force to process these files anyway)")
-        sys.exit(0)
+        return {"historical": len(log_files)}
 
     # Sort files chronologically using the timestamp in Garmin filenames
     # (log_YYYYMMDD_HHMMSS_...).  This ordering is required so that
@@ -1007,6 +1060,9 @@ def auto_process(ctx, path: Path, service: tuple, skip_uploads: bool, force: boo
 
     # Notify — only when this run actually handled something new; a card
     # re-insert where every file was already processed stays silent.
+    result = {**stats, "errors": len(parse_errors),
+              "aircraft": next((f.get("aircraft") for f in notified_flights
+                                if isinstance(f, dict) and f.get("aircraft")), None)}
     if stats['flights'] or stats['non_flights'] or parse_errors:
         manager = _notification_manager(cfg)
         if manager:
@@ -1018,6 +1074,7 @@ def auto_process(ctx, path: Path, service: tuple, skip_uploads: bool, force: boo
                 errors=parse_errors,
                 uploads_skipped=skip_uploads or not upload_services,
             ))
+    return result
 
 
 # ============================================================================
@@ -2212,6 +2269,21 @@ def _resolve_target_db_type(sd_card: Path, manifest: dict) -> Optional[int]:
     return None
 
 
+def _hold_card_lock(ctx, card) -> None:
+    """
+    Keep the unattended jobs away from this card until the command ends (``card``: a block
+    device, or the mount point of one; a plain directory needs no lock). Waits for a job
+    that is using it. Inside an unattended run, which already holds the lock, it is a no-op.
+    """
+    from avcardtool.core.card_access import card_lock, mounted_device
+    device = Path(card) if Path(card).is_block_device() else mounted_device(Path(card))
+    if device is None:
+        return
+    ctx.with_resource(card_lock(
+        ctx.obj['config'].system.data_dir, device,
+        on_wait=lambda: click.echo(f"Waiting for another avcardtool job to finish with {device}...")))
+
+
 @navdata.command('install')
 @click.argument(
     'sd_card',
@@ -2294,6 +2366,7 @@ def navdata_install(ctx, sd_card: Optional[Path], from_dir: Optional[Path], yes:
     if not sd_card.exists():
         click.echo(f"SD card path does not exist: {sd_card}", err=True)
         sys.exit(1)
+    _hold_card_lock(ctx, sd_card)
 
     # ---------------------------------------------------------------
     # Which avionics is this card for? Only its databases get installed.
@@ -2735,32 +2808,31 @@ def navdata_auto_update(ctx, device: Optional[Path]):
     runs too: it checks Garmin's G3X Touch / GTN Xi software pages, caches new
     packages and updates qualifying cards (see 'avcardtool firmware').
     """
-    # Restore pre-step: cards whose firmware cycle was confirmed/cancelled get their
-    # loader files removed and identity files back BEFORE navdata looks at them.
-    tracker, restored = _run_firmware_prestep(ctx, device)
-    try:
+    # One CardRun for the whole command: every card it touches is unmounted when it ends,
+    # however it ends, and the last job on a card sends the "safe to remove" email.
+    from avcardtool.core.card_access import JOB_NAVDATA, CardRun
+    cfg = ctx.obj['config']
+    log = logging.getLogger("avcardtool.navdata.auto_update")
+    with CardRun(cfg.system.data_dir, JOB_NAVDATA, log, device, dry_run=cfg.system.dry_run,
+                 notifier=lambda: _notification_manager(cfg)) as run:
+        # Restore pre-step: cards whose firmware cycle was confirmed/cancelled get their
+        # loader files removed and identity files back BEFORE navdata looks at them.
+        restored = _run_firmware_prestep(ctx, device, run)
         try:
-            _navdata_auto_update_impl(ctx, device)
+            _navdata_auto_update_impl(ctx, device, run)
         finally:
-            # Cards the pre-step had to mount stayed mounted for navdata; release them now.
-            if tracker is not None:
-                try:
-                    tracker.release()
-                except Exception:
-                    logging.getLogger("avcardtool.firmware").exception("Could not release card mounts")
-    finally:
-        if not isinstance(sys.exc_info()[1], KeyboardInterrupt):
-            _run_firmware_step(ctx, device, restored)
+            if not isinstance(sys.exc_info()[1], KeyboardInterrupt):
+                _run_firmware_step(ctx, device, restored, run)
 
 
-def _run_firmware_prestep(ctx, device: Optional[Path]):
-    """Restore cards after a confirmed/cancelled firmware cycle. Never raises: (tracker|None, serials)."""
+def _run_firmware_prestep(ctx, device: Optional[Path], run) -> set:
+    """Restore cards after a confirmed/cancelled firmware cycle. Never raises: the serials restored."""
     try:
         from avcardtool.firmware.auto import run_restore_pass
-        return run_restore_pass(ctx.obj['config'], device, logging.getLogger("avcardtool.firmware"))
+        return run_restore_pass(ctx.obj['config'], device, logging.getLogger("avcardtool.firmware"), run)
     except Exception:
         logging.getLogger("avcardtool.firmware").exception("Firmware restore step failed")
-        return None, set()
+        return set()
 
 
 def _navdata_block_reason(cfg, serial: Optional[str]) -> Optional[str]:
@@ -2779,7 +2851,7 @@ def _navdata_block_reason(cfg, serial: Optional[str]) -> Optional[str]:
             f"are not installing it.")
 
 
-def _run_firmware_step(ctx, device: Optional[Path], restored=None) -> None:
+def _run_firmware_step(ctx, device: Optional[Path], restored=None, run=None) -> None:
     """Run the firmware auto-update; log and swallow anything it raises."""
     _flog = logging.getLogger("avcardtool.firmware")
     try:
@@ -2788,7 +2860,7 @@ def _run_firmware_step(ctx, device: Optional[Path], restored=None) -> None:
         if fw is None or not fw.enabled:
             return
         from avcardtool.firmware.auto import run_firmware_auto_update
-        issues = run_firmware_auto_update(cfg, device, _flog, _notification_manager(cfg), restored)
+        issues = run_firmware_auto_update(cfg, device, _flog, _notification_manager(cfg), restored, run=run)
         if issues:
             _flog.error("FIRMWARE UPDATE COMPLETED WITH ISSUES (%d):", len(issues))
             for severity, msg in issues:
@@ -2799,7 +2871,7 @@ def _run_firmware_step(ctx, device: Optional[Path], restored=None) -> None:
         _flog.exception("Firmware step failed")
 
 
-def _navdata_auto_update_impl(ctx, device: Optional[Path]) -> None:
+def _navdata_auto_update_impl(ctx, device: Optional[Path], run) -> None:
     import datetime
     import logging as _logging
 
@@ -2881,24 +2953,9 @@ def _navdata_auto_update_impl(ctx, device: Optional[Path]) -> None:
     # Find SD cards
     # ---------------------------------------------------------------
     detector = SDCardDetector()
-    _we_mounted: Optional[str] = None
-    _we_remounted: list = []  # cards we remounted rw that should be unmounted when done
-
+    cards = detector.scan_for_cards()
     if device:
-        from avcardtool.core import resolve_device_mount_point, get_mount_point
-        already_mounted = get_mount_point(device) is not None
-        try:
-            mount = resolve_device_mount_point(device, readonly=dry_run)
-        except RuntimeError as e:
-            _log.error(f"Could not mount {device}: {e}")
-            sys.exit(1)
-        if not already_mounted:
-            _we_mounted = str(mount)
-        all_cards = detector.scan_for_cards()
-        cards = [c for c in all_cards if c.device_path == str(device)]
-    else:
-        cards = detector.scan_for_cards()
-
+        cards = [c for c in cards if c.device_path == str(device)]
     if not cards:
         _log.info("No SD cards found.")
         return
@@ -2908,436 +2965,464 @@ def _navdata_auto_update_impl(ctx, device: Optional[Path]) -> None:
     # ---------------------------------------------------------------
     issues: list = []  # (severity, message) pairs collected for end-of-run summary
 
-    for card in cards:
-        blocked = _navdata_block_reason(cfg, card.volume_id)
-        if blocked:
-            _log.info(f"Skipping {card.mount_point or card.device_path}: {blocked}")
-            continue
-
-        # udisks2 sometimes auto-mounts FAT volumes read-only (e.g. dirty bit),
-        # and a headless Pi doesn't auto-mount at all: mount the card ourselves
-        # (as the firmware step does) and unmount it again at the end.
-        # A dry run only reads, so it uses the existing mount as-is.
-        from avcardtool.core import resolve_device_mount_point
-        from avcardtool.core.utils import _is_mounted_readonly
-        if dry_run and card.mount_point:
-            mount = Path(card.mount_point)
-        else:
-            was_unmounted = not card.mount_point
-            was_readonly = not dry_run and _is_mounted_readonly(Path(card.device_path))
-            try:
-                mount = resolve_device_mount_point(Path(card.device_path), readonly=dry_run)
-            except RuntimeError as e:
-                _log.error(f"  Could not mount {card.device_path}"
-                           f"{'' if dry_run else ' read-write'}: {e}")
-                issues.append(("ERROR", f"Mount failed for {card.device_path}: {e}"))
+    for card in run.free_first(cards):
+        used = run.card(card.device_path, (card.volume_id or "").strip())
+        try:
+            blocked = _navdata_block_reason(cfg, card.volume_id)
+            if blocked:
+                _log.info(f"Skipping {card.mount_point or card.device_path}: {blocked}")
                 continue
-            if (was_unmounted or was_readonly) and str(mount) != _we_mounted:
-                _we_remounted.append(str(mount))
 
-        _log.info(f"Processing card: {mount}  serial={card.volume_id}")
+            # Look at the card and decide what it needs, then let it go: nothing stays mounted
+            # or locked during downloads, which can take hours. CardAccess unmounts the card
+            # when the block ends, also if it was mounted before (dry run: only if it mounted it).
+            with used.access(issues) as access:
+                mount = access.inspect()
+                _log.info(f"Processing card: {mount}  serial={card.volume_id}")
 
-        # --- Resolve avionics type ---
-        # Build a synthetic manifest so _resolve_target_db_type can do its checks.
-        # Entries cover all known avionics so feat_unlk.dat fallback has a full
-        # set of db_types to cross-reference against.
-        mock_manifest = {
-            "device_type_map": device_type_map,
-            "entries": [{"taw_database_type": pid} for pid in device_type_map.values()],
-        }
-        target_db_type = _resolve_target_db_type(mount, mock_manifest)
-        if target_db_type is None:
-            msg = (f"Cannot determine avionics for {mount} (volume {card.volume_id}). "
-                   f"Create avionics.txt with one of: {list(device_type_map.keys())}")
-            _log.warning(f"  {msg}")
-            issues.append(("WARNING", msg))
-            continue
+                # --- Resolve avionics type ---
+                # Build a synthetic manifest so _resolve_target_db_type can do its checks.
+                # Entries cover all known avionics so feat_unlk.dat fallback has a full
+                # set of db_types to cross-reference against.
+                mock_manifest = {
+                    "device_type_map": device_type_map,
+                    "entries": [{"taw_database_type": pid} for pid in device_type_map.values()],
+                }
+                target_db_type = _resolve_target_db_type(mount, mock_manifest)
+                if target_db_type is None:
+                    msg = (f"Cannot determine avionics for {mount} (volume {card.volume_id}). "
+                           f"Create avionics.txt with one of: {list(device_type_map.keys())}")
+                    _log.warning(f"  {msg}")
+                    issues.append(("WARNING", msg))
+                    continue
 
-        target_dev = next(
-            (d for d in ac.devices if device_type_map.get(d.name) == target_db_type),
-            None,
-        )
-        if target_dev is None:
-            unresolved = [d for d in ac.devices if d.name not in device_type_map]
-            if len(unresolved) == 1:
-                target_dev = unresolved[0]
-                device_type_map[target_dev.name] = target_db_type
-                _log.info(
-                    f"  Note: '{target_dev.name}' not in device model list by name "
-                    f"— using card's declared db_type 0x{target_db_type:04X}"
+                target_dev = next(
+                    (d for d in ac.devices if device_type_map.get(d.name) == target_db_type),
+                    None,
                 )
-            else:
-                # A garbage feat_unlk.dat (a damaged card) lands here too: say so
-                # in the summary instead of reporting the run as a clean success.
-                msg = (f"Card {mount} (volume {card.volume_id}): db_type=0x{target_db_type:04X} "
-                       f"matched none of this aircraft's avionics {list(device_type_map.keys())}"
-                       f" — not updated. Its feat_unlk.dat may be damaged; create avionics.txt "
-                       f"naming its avionics, or check the card")
-                _log.warning(f"  {msg}")
-                issues.append(("WARNING", msg))
-                continue
-
-        _log.info(f"  Avionics: {target_dev.name}")
-
-        # --- Read what is currently on the card ---
-        installed_cycles: dict = {}
-        cycles_file = mount / ".navdata_cycles.json"
-        if cycles_file.exists():
-            try:
-                installed_cycles = json.loads(cycles_file.read_text()).get("cycles", {})
-                _log.info(f"  Installed: {installed_cycles}")
-            except Exception as e:
-                _log.warning(f"  Could not read .navdata_cycles.json: {e}")
-        installed_cycles = _drop_missigned_cycles(
-            installed_cycles,
-            _feat_unlk_missigned(mount, target_db_type, target_dev.system_id_raw),
-            _log.warning)
-
-        # --- Select which issues to download ---
-        # current: latest installable, if different from what is on the card.
-        # next:    first issue in available_issues that is not yet installable
-        #          (upcoming cycle, pre-download).
-        #
-        # Entitlement check: skip a series entirely when installable_issues is
-        # empty AND issues_remaining is 0.  The aircraft API returns avdb_types
-        # for every database the device *supports*, not just ones the account is
-        # subscribed to.  Without this guard we would attempt to download and
-        # unlock databases the user has never purchased (e.g. Basemap on a GTN),
-        # resulting in 403 unlock errors and wasted downloads.
-        plan = []  # [(avdb, series, issue, old_issue, is_upcoming)]
-        already_current = []  # [{"database", "issue"}] for the notification
-        for avdb in target_dev.avdb_types:
-            installed_issue = installed_cycles.get(avdb.name, {}).get("issue")
-            for s in avdb.series:
-                installable_names = {i.name for i in s.installable_issues}
-
-                # No installable issues and no remaining subscription credits
-                # means the user is not entitled to this database — skip it.
-                if not s.installable_issues and s.issues_remaining == 0:
-                    continue
-
-                if s.installable_issues:
-                    current = s.installable_issues[0]
-                    if current.name != installed_issue:
-                        _log.info(f"  {avdb.name}: need current {current.name} (have {installed_issue or 'none'})")
-                        plan.append((avdb, s, current, installed_issue, False))
+                if target_dev is None:
+                    unresolved = [d for d in ac.devices if d.name not in device_type_map]
+                    if len(unresolved) == 1:
+                        target_dev = unresolved[0]
+                        device_type_map[target_dev.name] = target_db_type
+                        _log.info(
+                            f"  Note: '{target_dev.name}' not in device model list by name "
+                            f"— using card's declared db_type 0x{target_db_type:04X}"
+                        )
                     else:
-                        already_current.append({"database": avdb.name, "issue": current.name})
+                        # A garbage feat_unlk.dat (a damaged card) lands here too: say so
+                        # in the summary instead of reporting the run as a clean success.
+                        msg = (f"Card {mount} (volume {card.volume_id}): db_type=0x{target_db_type:04X} "
+                               f"matched none of this aircraft's avionics {list(device_type_map.keys())}"
+                               f" — not updated. Its feat_unlk.dat may be damaged; create avionics.txt "
+                               f"naming its avionics, or check the card")
+                        _log.warning(f"  {msg}")
+                        issues.append(("WARNING", msg))
+                        continue
 
-                for issue in s.available_issues:
-                    if issue.name not in installable_names:
-                        if issue.name != installed_issue:
-                            _log.info(f"  {avdb.name}: pre-downloading next cycle {issue.name}")
-                            plan.append((avdb, s, issue, installed_issue, True))
-                        break  # only the earliest upcoming cycle
+                _log.info(f"  Avionics: {target_dev.name}")
+                used.avionics, used.aircraft = target_dev.name, ac.tail_number
 
-        if not plan:
-            _log.info(f"  All databases current — nothing to do.")
-            continue
+                # --- Read what is currently on the card ---
+                installed_cycles: dict = {}
+                cycles_file = mount / ".navdata_cycles.json"
+                if cycles_file.exists():
+                    try:
+                        installed_cycles = json.loads(cycles_file.read_text()).get("cycles", {})
+                        _log.info(f"  Installed: {installed_cycles}")
+                    except Exception as e:
+                        _log.warning(f"  Could not read .navdata_cycles.json: {e}")
+                installed_cycles = _drop_missigned_cycles(
+                    installed_cycles,
+                    _feat_unlk_missigned(mount, target_db_type, target_dev.system_id_raw),
+                    _log.warning)
 
-        card_serial = card.volume_id or "0"
+                # --- Select which issues to download ---
+                # current: latest installable, if different from what is on the card.
+                # next:    first issue in available_issues that is not yet installable
+                #          (upcoming cycle, pre-download).
+                #
+                # Entitlement check: skip a series entirely when installable_issues is
+                # empty AND issues_remaining is 0.  The aircraft API returns avdb_types
+                # for every database the device *supports*, not just ones the account is
+                # subscribed to.  Without this guard we would attempt to download and
+                # unlock databases the user has never purchased (e.g. Basemap on a GTN),
+                # resulting in 403 unlock errors and wasted downloads.
+                plan = []  # [(avdb, series, issue, old_issue, is_upcoming)]
+                already_current = []  # [{"database", "issue"}] for the notification
+                for avdb in target_dev.avdb_types:
+                    installed_issue = installed_cycles.get(avdb.name, {}).get("issue")
+                    for s in avdb.series:
+                        installable_names = {i.name for i in s.installable_issues}
 
-        if dry_run:
-            _report_navdata_dry_run(
-                _log, notify_manager, plan, already_current, mount,
-                data_dir / "navdata" / "cache", card_serial, target_dev.name,
-                ac.tail_number, target_db_type,
-            )
-            continue
+                        # No installable issues and no remaining subscription credits
+                        # means the user is not entitled to this database — skip it.
+                        if not s.installable_issues and s.issues_remaining == 0:
+                            continue
 
-        # ---------------------------------------------------------------
-        # Download with shared cache + coordination
-        # ---------------------------------------------------------------
-        cache_dir = data_dir / "navdata" / "cache"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        card_dir  = data_dir / "navdata" / f"auto_{card_serial.replace('-', '')}"
-        card_dir.mkdir(parents=True, exist_ok=True)
+                        if s.installable_issues:
+                            current = s.installable_issues[0]
+                            if current.name != installed_issue:
+                                _log.info(f"  {avdb.name}: need current {current.name} (have {installed_issue or 'none'})")
+                                plan.append((avdb, s, current, installed_issue, False))
+                            else:
+                                already_current.append({"database": avdb.name, "issue": current.name})
 
-        # Read what the card already has (from feat_unlk.dat CRCs).
-        # These are compared against the CRCs stored per-issue in the
-        # download state to skip installs when the card is already current.
-        feat_unlk_crcs = _read_feat_unlk_crcs(mount, target_db_type, target_dev.system_id_raw)
-        if feat_unlk_crcs:
-            _log.info(f"  feat_unlk.dat CRCs: { {k: hex(v) for k, v in feat_unlk_crcs.items()} }")
+                        for issue in s.available_issues:
+                            if issue.name not in installable_names:
+                                if issue.name != installed_issue:
+                                    _log.info(f"  {avdb.name}: pre-downloading next cycle {issue.name}")
+                                    plan.append((avdb, s, issue, installed_issue, True))
+                                break  # only the earliest upcoming cycle
 
-        manifest_entries = []
-        unavailable: list = []  # current issues Garmin lists no file for on this card
-        # (avdb name, issue name) → cycle-transition info for the notification
-        plan_info = {
-            (avdb.name, issue.name): {
-                "old_issue": old_issue,
-                "upcoming": is_upcoming,
-                "effective_at": issue.effective_at,
-            }
-            for avdb, s, issue, old_issue, is_upcoming in plan
-        }
-        import time as _time
-
-        for avdb, s, issue, old_issue, is_upcoming in plan:
-            # Include series_id in the cache key so that different avionics
-            # families that share the same avdb name and cycle (e.g. GTN series
-            # 2230 vs G3X series 2239 both named "Navigation Data/2603") get
-            # separate cache slots and don't serve each other's TAW files.
-            cache_key = _dl_cache_key(s.series_id, issue.name, target_db_type)
-            issue_cache_dir = cache_dir / str(s.series_id) / issue.name
-
-            # --- Acquire download slot ---
-            slot = _acquire_dl_slot(cache_dir, cache_key)
-
-            if slot == "wait":
-                _log.info(f"  {cache_key}: another process is downloading, waiting...")
-                deadline = _time.time() + 1800
-                while _time.time() < deadline:
-                    _time.sleep(5)
-                    slot = _acquire_dl_slot(cache_dir, cache_key)
-                    if slot != "wait":
-                        break
-                if slot == "wait":
-                    _log.error(f"  {cache_key}: timed out waiting — skipping")
+                if not plan:
+                    _log.info(f"  All databases current — nothing to do.")
                     continue
 
-            if slot == "cached":
-                _log.info(f"  {cache_key}: using cached download")
-                # Check if this card already has this exact version via feat_unlk CRC.
-                dl_state = _read_dl_state(cache_dir)
-                cached_crcs = dl_state.get(cache_key, {}).get("feature_crcs", {})
-                feat_name = _AVDB_TO_FEAT_UNLK.get(avdb.name)
-                if (feat_name
-                        and feat_unlk_crcs.get(feat_name)
-                        and cached_crcs.get(feat_name)
-                        and feat_unlk_crcs[feat_name] == cached_crcs[feat_name]):
-                    _log.info(
-                        f"  {avdb.name}/{issue.name}: feat_unlk CRC matches "
-                        f"(0x{feat_unlk_crcs[feat_name]:08X}) — already installed, skipping"
+                card_serial = card.volume_id or "0"
+
+                if dry_run:
+                    _report_navdata_dry_run(
+                        _log, notify_manager, plan, already_current, mount,
+                        data_dir / "navdata" / "cache", card_serial, target_dev.name,
+                        ac.tail_number, target_db_type,
                     )
                     continue
 
-                # Hardlink cached files into this card's dir and rebuild manifest entries.
-                entries, err = _manifest_entries_from_cache(
-                    api, cache_dir, card_dir, dl_state.get(cache_key, {}), avdb, s, issue,
-                    target_dev.device_id, target_db_type, [])
-                if err:
-                    msg = f"{err} for {target_dev.name}: not installed"
+                # ---------------------------------------------------------------
+                # Download with shared cache + coordination
+                # ---------------------------------------------------------------
+                cache_dir = data_dir / "navdata" / "cache"
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                card_dir  = data_dir / "navdata" / f"auto_{card_serial.replace('-', '')}"
+                card_dir.mkdir(parents=True, exist_ok=True)
+
+                # Read what the card already has (from feat_unlk.dat CRCs).
+                # These are compared against the CRCs stored per-issue in the
+                # download state to skip installs when the card is already current.
+                feat_unlk_crcs = _read_feat_unlk_crcs(mount, target_db_type, target_dev.system_id_raw)
+                if feat_unlk_crcs:
+                    _log.info(f"  feat_unlk.dat CRCs: { {k: hex(v) for k, v in feat_unlk_crcs.items()} }")
+                cycles_before = _card_cycles_text(mount)
+
+            manifest_entries = []
+            unavailable: list = []  # current issues Garmin lists no file for on this card
+            # (avdb name, issue name) → cycle-transition info for the notification
+            plan_info = {
+                (avdb.name, issue.name): {
+                    "old_issue": old_issue,
+                    "upcoming": is_upcoming,
+                    "effective_at": issue.effective_at,
+                }
+                for avdb, s, issue, old_issue, is_upcoming in plan
+            }
+            import time as _time
+
+            for avdb, s, issue, old_issue, is_upcoming in plan:
+                # Include series_id in the cache key so that different avionics
+                # families that share the same avdb name and cycle (e.g. GTN series
+                # 2230 vs G3X series 2239 both named "Navigation Data/2603") get
+                # separate cache slots and don't serve each other's TAW files.
+                cache_key = _dl_cache_key(s.series_id, issue.name, target_db_type)
+                issue_cache_dir = cache_dir / str(s.series_id) / issue.name
+
+                # --- Acquire download slot ---
+                slot = _acquire_dl_slot(cache_dir, cache_key)
+
+                if slot == "wait":
+                    _log.info(f"  {cache_key}: another process is downloading, waiting...")
+                    deadline = _time.time() + 1800
+                    while _time.time() < deadline:
+                        _time.sleep(5)
+                        slot = _acquire_dl_slot(cache_dir, cache_key)
+                        if slot != "wait":
+                            break
+                    if slot == "wait":
+                        _log.error(f"  {cache_key}: timed out waiting — skipping")
+                        continue
+
+                if slot == "cached":
+                    _log.info(f"  {cache_key}: using cached download")
+                    # Check if this card already has this exact version via feat_unlk CRC.
+                    dl_state = _read_dl_state(cache_dir)
+                    cached_crcs = dl_state.get(cache_key, {}).get("feature_crcs", {})
+                    feat_name = _AVDB_TO_FEAT_UNLK.get(avdb.name)
+                    if (feat_name
+                            and feat_unlk_crcs.get(feat_name)
+                            and cached_crcs.get(feat_name)
+                            and feat_unlk_crcs[feat_name] == cached_crcs[feat_name]):
+                        _log.info(
+                            f"  {avdb.name}/{issue.name}: feat_unlk CRC matches "
+                            f"(0x{feat_unlk_crcs[feat_name]:08X}) — already installed, skipping"
+                        )
+                        continue
+
+                    # Hardlink cached files into this card's dir and rebuild manifest entries.
+                    entries, err = _manifest_entries_from_cache(
+                        api, cache_dir, card_dir, dl_state.get(cache_key, {}), avdb, s, issue,
+                        target_dev.device_id, target_db_type, [])
+                    if err:
+                        msg = f"{err} for {target_dev.name}: not installed"
+                        _log.error(f"  {msg}")
+                        if not is_upcoming:
+                            issues.append(("ERROR", msg))
+                        continue
+                    manifest_entries.extend(entries)
+                    continue
+
+                # slot == "mine" — download now. List files first (no unlock
+                # needed) and keep only this card's avionics before unlocking.
+                try:
+                    issue_files = api.list_files(s.series_id, issue.name)
+                except Exception as e:
+                    msg = f"File list failed for {cache_key}: {e}"
+                    _log.error(f"  {msg}")
+                    issues.append(("ERROR", msg))
+                    _release_dl_slot(cache_dir, cache_key, [], {}, [], avdb.type_id, s.series_id, success=False)
+                    continue
+
+                # Garmin's list for this device's series is the device's own files.
+                card_files = issue_files.main_files + issue_files.auxiliary_files
+                # A TAW whose header names another family (a GTN's 'jg600a-*') is only
+                # installable if the unlock response brings license files (checked below).
+                mismatched = _taw_header_mismatches(api, card_files, target_db_type)
+                if not card_files:
+                    _log.info(f"  {cache_key}: nothing for this card's avionics — skipped")
+                    # Not cached as done: Garmin may list the file later, and the
+                    # next run should notice. (The check is one small API call.)
+                    _release_dl_slot(cache_dir, cache_key, [], {}, issue_files.removable_paths,
+                                     avdb.type_id, s.series_id, success=False)
+                    if not is_upcoming:
+                        unavailable.append(f"{avdb.name} {issue.name}")
+                    continue
+
+                # Cheap pre-check, before unlocking or downloading anything: if every
+                # TAW's database CRC (read with tiny Range requests) already matches
+                # what the card's feat_unlk.dat records, the card has this exact
+                # version, e.g. Terrain installed by Garmin's own tool, which leaves
+                # no .navdata_cycles.json entry. Don't fetch gigabytes for it.
+                if feat_unlk_crcs and all(
+                    f.file_name.lower().endswith(".taw") for f in card_files
+                ):
+                    remote_crcs = [api.peek_taw_feature_crcs(f) for f in card_files]
+                    if all(
+                        r and all(feat_unlk_crcs.get(k) == v for k, v in r.items())
+                        for r in remote_crcs
+                    ):
+                        _log.info(
+                            f"  {avdb.name}/{issue.name}: card's feat_unlk CRCs already "
+                            f"match — already installed, skipping download"
+                        )
+                        # Not marked complete: another card may still need these files.
+                        _release_dl_slot(cache_dir, cache_key, [], {}, [],
+                                         avdb.type_id, s.series_id, success=False)
+                        continue
+
+                license_entries: list = []
+                unlock_files: dict = {}
+                try:
+                    license_entries, unlock_files, _codes = _unlock_for_install(
+                        api, s.series_id, issue.name, target_dev.device_id,
+                        card_dir / str(s.series_id) / issue.name / "licenses", card_dir)
+                    if license_entries:
+                        _log.info(f"  Fetched {len(license_entries)} license file(s)")
+                except Exception as e:
+                    msg = f"Unlock failed for {cache_key}: {e}"
+                    _log.warning(f"  {msg}")
+                    issues.append(("WARNING", msg))
+                card_files, dropped = _drop_foreign_taws(card_files, mismatched, license_entries)
+                for f, t in (dropped if card_files else []):
+                    _log.info(f"  Skipping {f.file_name}: header type 0x{t:04X} is another "
+                              f"avionics family (this card is 0x{target_db_type:04X})")
+                if not card_files:
+                    msg = _missing_licenses_message(
+                        f"{avdb.name} {issue.name}", target_dev.name, mismatched)
                     _log.error(f"  {msg}")
                     if not is_upcoming:
                         issues.append(("ERROR", msg))
-                    continue
-                manifest_entries.extend(entries)
-                continue
-
-            # slot == "mine" — download now. List files first (no unlock
-            # needed) and keep only this card's avionics before unlocking.
-            try:
-                issue_files = api.list_files(s.series_id, issue.name)
-            except Exception as e:
-                msg = f"File list failed for {cache_key}: {e}"
-                _log.error(f"  {msg}")
-                issues.append(("ERROR", msg))
-                _release_dl_slot(cache_dir, cache_key, [], {}, [], avdb.type_id, s.series_id, success=False)
-                continue
-
-            # Garmin's list for this device's series is the device's own files.
-            card_files = issue_files.main_files + issue_files.auxiliary_files
-            # A TAW whose header names another family (a GTN's 'jg600a-*') is only
-            # installable if the unlock response brings license files (checked below).
-            mismatched = _taw_header_mismatches(api, card_files, target_db_type)
-            if not card_files:
-                _log.info(f"  {cache_key}: nothing for this card's avionics — skipped")
-                # Not cached as done: Garmin may list the file later, and the
-                # next run should notice. (The check is one small API call.)
-                _release_dl_slot(cache_dir, cache_key, [], {}, issue_files.removable_paths,
-                                 avdb.type_id, s.series_id, success=False)
-                if not is_upcoming:
-                    unavailable.append(f"{avdb.name} {issue.name}")
-                continue
-
-            # Cheap pre-check, before unlocking or downloading anything: if every
-            # TAW's database CRC (read with tiny Range requests) already matches
-            # what the card's feat_unlk.dat records, the card has this exact
-            # version, e.g. Terrain installed by Garmin's own tool, which leaves
-            # no .navdata_cycles.json entry. Don't fetch gigabytes for it.
-            if feat_unlk_crcs and all(
-                f.file_name.lower().endswith(".taw") for f in card_files
-            ):
-                remote_crcs = [api.peek_taw_feature_crcs(f) for f in card_files]
-                if all(
-                    r and all(feat_unlk_crcs.get(k) == v for k, v in r.items())
-                    for r in remote_crcs
-                ):
-                    _log.info(
-                        f"  {avdb.name}/{issue.name}: card's feat_unlk CRCs already "
-                        f"match — already installed, skipping download"
-                    )
-                    # Not marked complete: another card may still need these files.
-                    _release_dl_slot(cache_dir, cache_key, [], {}, [],
+                    _release_dl_slot(cache_dir, cache_key, [], {}, issue_files.removable_paths,
                                      avdb.type_id, s.series_id, success=False)
                     continue
 
-            license_entries: list = []
-            unlock_files: dict = {}
-            try:
-                license_entries, unlock_files, _codes = _unlock_for_install(
-                    api, s.series_id, issue.name, target_dev.device_id,
-                    card_dir / str(s.series_id) / issue.name / "licenses", card_dir)
-                if license_entries:
-                    _log.info(f"  Fetched {len(license_entries)} license file(s)")
-            except Exception as e:
-                msg = f"Unlock failed for {cache_key}: {e}"
-                _log.warning(f"  {msg}")
-                issues.append(("WARNING", msg))
-            card_files, dropped = _drop_foreign_taws(card_files, mismatched, license_entries)
-            for f, t in (dropped if card_files else []):
-                _log.info(f"  Skipping {f.file_name}: header type 0x{t:04X} is another "
-                          f"avionics family (this card is 0x{target_db_type:04X})")
-            if not card_files:
-                msg = _missing_licenses_message(
-                    f"{avdb.name} {issue.name}", target_dev.name, mismatched)
-                _log.error(f"  {msg}")
-                if not is_upcoming:
-                    issues.append(("ERROR", msg))
-                _release_dl_slot(cache_dir, cache_key, [], {}, issue_files.removable_paths,
-                                 avdb.type_id, s.series_id, success=False)
-                continue
+                downloaded: list = []
+                file_entries: list = []
+                for db_file in card_files:
+                    try:
+                        dest = api.download_file(db_file, issue_cache_dir)
+                        _log.info(f"  Downloaded {dest.name} ({dest.stat().st_size:,} bytes)")
 
-            downloaded: list = []
-            file_entries: list = []
-            for db_file in card_files:
-                try:
-                    dest = api.download_file(db_file, issue_cache_dir)
-                    _log.info(f"  Downloaded {dest.name} ({dest.stat().st_size:,} bytes)")
+                        # Record the card's own avionics type (not the header's: a GTN's
+                        # nav data is 'jg600a-*.taw', header type G600): install matches
+                        # on it and signs feat_unlk.dat with it.
+                        taw_db_type = target_db_type if dest.suffix.lower() == ".taw" else None
+                        if taw_db_type is not None:
+                            try:
+                                header_type = TAWParser().parse(dest).header.database_type
+                                if header_type != target_db_type:
+                                    _log.info(f"  {dest.name}: header type 0x{header_type:04X}, "
+                                              f"installing as 0x{target_db_type:04X}")
+                            except Exception:
+                                pass
 
-                    # Record the card's own avionics type (not the header's: a GTN's
-                    # nav data is 'jg600a-*.taw', header type G600): install matches
-                    # on it and signs feat_unlk.dat with it.
-                    taw_db_type = target_db_type if dest.suffix.lower() == ".taw" else None
-                    if taw_db_type is not None:
-                        try:
-                            header_type = TAWParser().parse(dest).header.database_type
-                            if header_type != target_db_type:
-                                _log.info(f"  {dest.name}: header type 0x{header_type:04X}, "
-                                          f"installing as 0x{target_db_type:04X}")
-                        except Exception:
-                            pass
+                        cache_path = str(dest.relative_to(cache_dir))
+                        downloaded.append(dest)
+                        taw_region_paths = (_licensed_region_paths(dest, unlock_files)
+                                            if taw_db_type is not None else {})
+                        file_entries.append({
+                            "cache_path": cache_path,
+                            "destination": db_file.destination,
+                            "taw_database_type": taw_db_type,
+                        })
+                        # Hardlink into card dir
+                        _link_or_copy(dest, card_dir / cache_path)
+                        manifest_entries.append({
+                            "local_path": cache_path,
+                            "destination": db_file.destination,
+                            "avdb_type": avdb.name,
+                            "avdb_type_id": avdb.type_id,
+                            "series_id": s.series_id,
+                            "issue_name": issue.name,
+                            "device_id": target_dev.device_id,
+                            "removable_paths": issue_files.removable_paths,
+                            "unlock_codes": [],
+                            "taw_database_type": taw_db_type,
+                            **({"region_paths": taw_region_paths} if taw_region_paths else {}),
+                        })
+                    except Exception as e:
+                        msg = f"Download failed for {db_file.file_name}: {e}"
+                        _log.error(f"  {msg}")
+                        issues.append(("ERROR", msg))
 
-                    cache_path = str(dest.relative_to(cache_dir))
-                    downloaded.append(dest)
-                    taw_region_paths = (_licensed_region_paths(dest, unlock_files)
-                                        if taw_db_type is not None else {})
-                    file_entries.append({
-                        "cache_path": cache_path,
-                        "destination": db_file.destination,
-                        "taw_database_type": taw_db_type,
-                    })
-                    # Hardlink into card dir
-                    _link_or_copy(dest, card_dir / cache_path)
-                    manifest_entries.append({
-                        "local_path": cache_path,
-                        "destination": db_file.destination,
-                        "avdb_type": avdb.name,
-                        "avdb_type_id": avdb.type_id,
-                        "series_id": s.series_id,
-                        "issue_name": issue.name,
-                        "device_id": target_dev.device_id,
-                        "removable_paths": issue_files.removable_paths,
-                        "unlock_codes": [],
-                        "taw_database_type": taw_db_type,
-                        **({"region_paths": taw_region_paths} if taw_region_paths else {}),
-                    })
-                except Exception as e:
-                    msg = f"Download failed for {db_file.file_name}: {e}"
-                    _log.error(f"  {msg}")
-                    issues.append(("ERROR", msg))
+                if downloaded:
+                    for lic in license_entries:
+                        manifest_entries.append(_license_manifest_entry(
+                            lic, avdb.name, avdb.type_id, s.series_id, issue.name,
+                            target_dev.device_id))
 
-            if downloaded:
-                for lic in license_entries:
-                    manifest_entries.append(_license_manifest_entry(
-                        lic, avdb.name, avdb.type_id, s.series_id, issue.name,
-                        target_dev.device_id))
+                # Extract per-feature CRCs from the downloaded TAW files (fast path:
+                # read last 4 bytes of each raw region — no full extraction needed).
+                feature_crcs: dict = {}
+                for dest in downloaded:
+                    if dest.suffix.lower() == ".taw":
+                        feature_crcs.update(_extract_taw_crcs(dest))
+                if feature_crcs:
+                    _log.info(f"  Extracted CRCs: { {k: hex(v) for k, v in feature_crcs.items()} }")
 
-            # Extract per-feature CRCs from the downloaded TAW files (fast path:
-            # read last 4 bytes of each raw region — no full extraction needed).
-            feature_crcs: dict = {}
-            for dest in downloaded:
-                if dest.suffix.lower() == ".taw":
-                    feature_crcs.update(_extract_taw_crcs(dest))
-            if feature_crcs:
-                _log.info(f"  Extracted CRCs: { {k: hex(v) for k, v in feature_crcs.items()} }")
+                _release_dl_slot(
+                    cache_dir, cache_key,
+                    files=file_entries,
+                    feature_crcs=feature_crcs,
+                    removable_paths=issue_files.removable_paths,
+                    avdb_type_id=avdb.type_id,
+                    series_id=s.series_id,
+                    success=bool(downloaded),
+                )
 
-            _release_dl_slot(
-                cache_dir, cache_key,
-                files=file_entries,
-                feature_crcs=feature_crcs,
-                removable_paths=issue_files.removable_paths,
-                avdb_type_id=avdb.type_id,
-                series_id=s.series_id,
-                success=bool(downloaded),
-            )
-
-        for what in unavailable:
-            msg = (f"{what} is available but Garmin's file list has no file for "
-                   f"{target_dev.name} (card {card_serial}) — not installed")
-            _log.error(f"  {msg}")
-            issues.append(("ERROR", msg))
-
-        if not manifest_entries:
-            _log.info(f"  Nothing to install for card at {mount}")
-            continue
-
-        # Write per-card manifest (files are in card_dir, local_path relative to card_dir)
-        system_ids = [target_dev.system_id_raw] if target_dev.system_id_raw is not None else []
-        manifest_path = card_dir / "navdata_manifest.json"
-        with open(manifest_path, "w") as f:
-            json.dump({
-                "downloaded_at": datetime.datetime.now().isoformat(),
-                "aircraft": ac.tail_number,
-                "card_serial": card_serial,
-                "system_ids": system_ids,
-                "device_database_type": target_db_type,
-                "device_type_map": device_type_map,
-                "entries": manifest_entries,
-            }, f, indent=2)
-
-        _log.info(f"  Installing to {mount}...")
-        install_ok = True
-        try:
-            ctx.invoke(navdata_install, sd_card=mount, from_dir=card_dir, yes=True)
-        except SystemExit as e:
-            if e.code != 0:
-                install_ok = False
-                msg = f"Install failed for card at {mount} (exit {e.code})"
+            for what in unavailable:
+                msg = (f"{what} is available but Garmin's file list has no file for "
+                       f"{target_dev.name} (card {card_serial}) — not installed")
                 _log.error(f"  {msg}")
                 issues.append(("ERROR", msg))
-        except Exception as e:
-            install_ok = False
-            msg = f"Install raised for card at {mount}: {e}"
-            _log.error(f"  {msg}")
-            issues.append(("ERROR", msg))
 
-        if install_ok and notify_manager:
-            # One entry per unique database/cycle actually staged for this card
-            installed_dbs = []
-            seen_installs: set = set()
-            for entry in manifest_entries:
-                key = (entry["avdb_type"], entry["issue_name"])
-                if key in seen_installs:
+            if not manifest_entries:
+                _log.info(f"  Nothing to install for card at {mount}")
+                continue
+
+            # Write per-card manifest (files are in card_dir, local_path relative to card_dir)
+            system_ids = [target_dev.system_id_raw] if target_dev.system_id_raw is not None else []
+            manifest_path = card_dir / "navdata_manifest.json"
+            with open(manifest_path, "w") as f:
+                json.dump({
+                    "downloaded_at": datetime.datetime.now().isoformat(),
+                    "aircraft": ac.tail_number,
+                    "card_serial": card_serial,
+                    "system_ids": system_ids,
+                    "device_database_type": target_db_type,
+                    "device_type_map": device_type_map,
+                    "entries": manifest_entries,
+                }, f, indent=2)
+
+            # Take the card again to write. CardAccess remounts it and checks that it is the card
+            # identified above; what is on it is checked again because another job may have
+            # changed it while this one was downloading.
+            install_ok = True
+            with used.access(issues) as access:
+                try:
+                    mount = access.writable()
+                except Exception as e:
+                    msg = f"Card {card.device_path} could not be opened for writing: {e}"
+                    _log.error(f"  {msg}")
+                    issues.append(("ERROR", msg))
+                    used.problem(f"The databases were not installed: {e}")
                     continue
-                seen_installs.add(key)
-                info = plan_info.get(key, {})
-                installed_dbs.append({
-                    "database": entry["avdb_type"],
-                    "old_issue": info.get("old_issue"),
-                    "new_issue": entry["issue_name"],
-                    "effective_at": info.get("effective_at"),
-                    "upcoming": info.get("upcoming", False),
-                })
-            notify_manager.notify(build_navdata_updated_event(
-                card_serial=card_serial,
-                avionics=target_dev.name,
-                aircraft=ac.tail_number,
-                installed=installed_dbs,
-                already_current=already_current,
-                file_count=len(manifest_entries),
-            ))
+                changed = None
+                if _navdata_block_reason(cfg, card.volume_id):
+                    changed = "a firmware update was started on it"
+                elif _card_cycles_text(mount) != cycles_before:
+                    changed = "its installed databases changed"
+                elif _resolve_target_db_type(mount, mock_manifest) != target_db_type:
+                    changed = "it now identifies as other avionics"
+                if changed:
+                    msg = (f"Card {card.device_path}: {changed} while the downloads ran; not installed "
+                           f"now, the next run checks it again")
+                    _log.warning(f"  {msg}")
+                    issues.append(("WARNING", msg))
+                    continue
+                _log.info(f"  Installing to {mount}...")
+                try:
+                    ctx.invoke(navdata_install, sd_card=mount, from_dir=card_dir, yes=True)
+                except SystemExit as e:
+                    if e.code != 0:
+                        install_ok = False
+                        msg = f"Install failed for card at {mount} (exit {e.code})"
+                        _log.error(f"  {msg}")
+                        issues.append(("ERROR", msg))
+                except Exception as e:
+                    install_ok = False
+                    msg = f"Install raised for card at {mount}: {e}"
+                    _log.error(f"  {msg}")
+                    issues.append(("ERROR", msg))
+            # The card is unmounted now (or its unmount failure is reported).
+            if not install_ok:
+                used.problem("The database install did not complete; the card may hold a mix of old "
+                             "and new databases. Update it again before relying on its databases.")
+
+            if install_ok:
+                # One entry per unique database/cycle actually staged for this card
+                installed_dbs = []
+                seen_installs: set = set()
+                for entry in manifest_entries:
+                    key = (entry["avdb_type"], entry["issue_name"])
+                    if key in seen_installs:
+                        continue
+                    seen_installs.add(key)
+                    info = plan_info.get(key, {})
+                    installed_dbs.append({
+                        "database": entry["avdb_type"],
+                        "old_issue": info.get("old_issue"),
+                        "new_issue": entry["issue_name"],
+                        "effective_at": info.get("effective_at"),
+                        "upcoming": info.get("upcoming", False),
+                    })
+                    used.done.append(
+                        f"{entry['avdb_type']} {entry['issue_name']} installed"
+                        + (f" (takes effect {str(info['effective_at'])[:10]})"
+                           if info.get("upcoming") and info.get("effective_at") else ""))
+            if install_ok and notify_manager:
+                notify_manager.notify(build_navdata_updated_event(
+                    card_serial=card_serial,
+                    avionics=target_dev.name,
+                    aircraft=ac.tail_number,
+                    installed=installed_dbs,
+                    already_current=already_current,
+                    file_count=len(manifest_entries),
+                ))
+
+        except Exception as e:      # this card only; the others still get their turn
+            msg = f"Navdata update failed for {card.device_path}: {e}"
+            _log.exception(msg)
+            issues.append(("ERROR", msg))
+            used.problem(msg)
 
     # ---------------------------------------------------------------
     # End-of-run summary
@@ -3363,18 +3448,13 @@ def _navdata_auto_update_impl(ctx, device: Optional[Path]) -> None:
         except Exception as e:
             _log.warning(f"Navdata cache pruning failed: {e}")
 
-    if _we_mounted:
-        try:
-            detector.unmount_card(_we_mounted)
-        except Exception as e:
-            _log.warning(f"Could not unmount {_we_mounted}: {e}")
 
-    for mount_point in _we_remounted:
-        try:
-            detector.unmount_card(mount_point)
-            _log.info(f"Unmounted {mount_point}")
-        except Exception as e:
-            _log.warning(f"Could not unmount {mount_point}: {e}")
+def _card_cycles_text(mount: Path) -> Optional[str]:
+    """The card's .navdata_cycles.json as text (None if absent): to see whether it changed."""
+    try:
+        return (Path(mount) / ".navdata_cycles.json").read_text()
+    except OSError:
+        return None
 
 
 def _dl_cache_key(series_id: int, issue_name: str, db_type: Optional[int]) -> str:
@@ -4212,6 +4292,7 @@ def firmware_install(ctx, product_key: str, device: Optional[Path], yes: bool, e
         if device is not None and not device.is_dir():
             dev = device
             existing = _get_mount(dev)
+            _hold_card_lock(ctx, dev)
             mount = mounts.inspect(dev, str(existing) if existing else None)
         elif device is not None:
             mount = device
@@ -4221,6 +4302,7 @@ def firmware_install(ctx, product_key: str, device: Optional[Path], yes: bool, e
                 names = ", ".join(c.device_path for c in cards) or "none found"
                 raise click.ClickException(f"Name the card to use (cards present: {names}).")
             dev = Path(cards[0].device_path)
+            _hold_card_lock(ctx, dev)
             mount = mounts.inspect(dev, cards[0].mount_point)
 
         try:
@@ -4713,91 +4795,123 @@ def setup_wizard(ctx, config_path: Optional[Path]):
     )
 
     # ------------------------------------------------------------------
-    # Section 5: Email notifications
+    # Section 5: Notifications (email, ntfy)
     # ------------------------------------------------------------------
-    click.echo("\n── Email Notifications ───────────────────────────────────")
+    click.echo("\n── Notifications ─────────────────────────────────────────")
     click.echo(
-        "\navcardtool can email you after flight logs are processed (with the\n"
-        "final Hobbs/Tach times and upload results) and when new database\n"
-        "cycles are installed to a card — plus alerts when something needs\n"
-        "attention, such as an expired flyGarmin login.\n"
+        "\navcardtool can notify you after flight logs are processed (with the\n"
+        "final Hobbs/Tach times and upload results), when new database cycles\n"
+        "are installed to a card, and when a card is safe to remove — plus\n"
+        "alerts when something needs attention, such as an expired flyGarmin\n"
+        "login. Notifications go by email, as ntfy push notifications to your\n"
+        "phone (https://ntfy.sh), or both.\n"
     )
 
-    notifications_enabled = click.confirm("Enable email notifications?", default=False)
+    notifications_enabled = click.confirm("Enable notifications?", default=False)
     notification_backends = {}
 
     if notifications_enabled:
-        click.echo(
-            "\n  Any SMTP provider works. Gmail accounts with 2FA need an App\n"
-            "  Password (https://myaccount.google.com/apppasswords) — your\n"
-            "  normal password will be rejected.\n"
+        channel = click.prompt(
+            "  Send them by", type=click.Choice(["ntfy", "email", "both"]), default="ntfy"
         )
-        smtp_host = click.prompt("  SMTP server", default="smtp.gmail.com")
-        smtp_port = click.prompt(
-            "  SMTP port (587 = STARTTLS, 465 = implicit TLS)", default=587, type=int
-        )
-        smtp_username = click.prompt(
-            "  SMTP username (usually your email address; empty for localhost relays)",
-            default="", show_default=False
-        )
-        smtp_password = _prompt_password("  SMTP password: ") if smtp_username else ""
-        from avcardtool.notifications.backends.email_smtp import normalize_password
-        if normalize_password(smtp_password, smtp_host) != smtp_password:
-            smtp_password = normalize_password(smtp_password, smtp_host)
-            click.echo("  (Removed the spaces from the Gmail app password — they're not part of it.)")
-        from_addr = click.prompt(
-            "  From address",
-            default=smtp_username if '@' in smtp_username else None
-        )
-        to_raw = click.prompt(
-            "  Send notifications to (comma-separated)",
-            default=smtp_username if '@' in smtp_username else None
-        )
-        to_addrs = [addr.strip() for addr in to_raw.split(',') if addr.strip()]
+        channels = ["ntfy", "email"] if channel == "both" else [channel]
 
-        notification_backends['email'] = {
-            'enabled': True,
-            'smtp_host': smtp_host,
-            'smtp_port': smtp_port,
-            # TLS always, except for localhost relays (mirrors the backend's
-            # policy of refusing plaintext to any remote host)
-            'use_tls': smtp_host not in ('localhost', '127.0.0.1', '::1'),
-            'username': smtp_username,
-            'password': smtp_password,
-            'from_addr': from_addr,
-            'to_addrs': to_addrs,
-        }
+        if "ntfy" in channels:
+            import secrets as _secrets
+            click.echo(
+                "\n  Install the ntfy app on your phone and subscribe to the topic below.\n"
+                "  On ntfy.sh anyone who knows a topic name can read it: keep the\n"
+                "  suggested random name, or use a reserved topic with an access token.\n"
+            )
+            ntfy_server = click.prompt("  ntfy server", default="https://ntfy.sh")
+            ntfy_topic = click.prompt(
+                "  Topic", default=f"avcardtool-{_secrets.token_urlsafe(12)}"
+            )
+            ntfy_token = _prompt_password(
+                "  Access token (empty if the topic needs none): "
+            )
+            notification_backends['ntfy'] = {
+                'enabled': True,
+                'server': ntfy_server.strip(),
+                'topic': ntfy_topic.strip(),
+                'token': (ntfy_token or "").strip(),
+            }
 
-        if click.confirm("\n  Send a test email now?", default=True):
+        if "email" in channels:
+            click.echo(
+                "\n  Any SMTP provider works. Gmail accounts with 2FA need an App\n"
+                "  Password (https://myaccount.google.com/apppasswords) — your\n"
+                "  normal password will be rejected.\n"
+            )
+            smtp_host = click.prompt("  SMTP server", default="smtp.gmail.com")
+            smtp_port = click.prompt(
+                "  SMTP port (587 = STARTTLS, 465 = implicit TLS)", default=587, type=int
+            )
+            smtp_username = click.prompt(
+                "  SMTP username (usually your email address; empty for localhost relays)",
+                default="", show_default=False
+            )
+            smtp_password = _prompt_password("  SMTP password: ") if smtp_username else ""
+            from avcardtool.notifications.backends.email_smtp import normalize_password
+            if normalize_password(smtp_password, smtp_host) != smtp_password:
+                smtp_password = normalize_password(smtp_password, smtp_host)
+                click.echo("  (Removed the spaces from the Gmail app password — they're not part of it.)")
+            from_addr = click.prompt(
+                "  From address",
+                default=smtp_username if '@' in smtp_username else None
+            )
+            to_raw = click.prompt(
+                "  Send notifications to (comma-separated)",
+                default=smtp_username if '@' in smtp_username else None
+            )
+            to_addrs = [addr.strip() for addr in to_raw.split(',') if addr.strip()]
+
+            notification_backends['email'] = {
+                'enabled': True,
+                'smtp_host': smtp_host,
+                'smtp_port': smtp_port,
+                # TLS always, except for localhost relays (mirrors the backend's
+                # policy of refusing plaintext to any remote host)
+                'use_tls': smtp_host not in ('localhost', '127.0.0.1', '::1'),
+                'username': smtp_username,
+                'password': smtp_password,
+                'from_addr': from_addr,
+                'to_addrs': to_addrs,
+            }
+
+
+        if click.confirm("\n  Send a test notification now?", default=True):
             import socket as _socket
-            from avcardtool.notifications.backends.email_smtp import EmailBackend
+            from avcardtool.notifications.backends import BACKENDS
             from avcardtool.notifications.base import NotificationEvent, Severity
 
-            backend = EmailBackend(notification_backends['email'])
-            problems = backend.validate_config()
-            if problems:
-                for problem in problems:
-                    click.echo(f"    ✗ {problem}")
-            else:
-                click.echo("    Sending...")
-                result = backend.send(NotificationEvent(
-                    event_type="test",
-                    severity=Severity.INFO,
-                    title="Test notification",
-                    body=(
-                        f"avcardtool setup on {_socket.gethostname()} can send email.\n"
-                        "Notification delivery is working."
-                    ),
-                ))
-                if result.success:
-                    click.echo(f"    ✓ {result.message}")
-                else:
-                    click.echo(f"    ✗ {result.message}")
-                    if not click.confirm(
-                        "    Keep this email configuration anyway?", default=True
-                    ):
-                        notifications_enabled = False
-                        notification_backends = {}
+            test_event = NotificationEvent(
+                event_type="test",
+                severity=Severity.INFO,
+                title="Test notification",
+                body=(
+                    f"avcardtool setup on {_socket.gethostname()} can send notifications.\n"
+                    "Notification delivery is working."
+                ),
+            )
+            failed = False
+            for name, backend_cfg in notification_backends.items():
+                backend = BACKENDS[name](backend_cfg)
+                problems = backend.validate_config()
+                if problems:
+                    failed = True
+                    for problem in problems:
+                        click.echo(f"    ✗ {problem}")
+                    continue
+                click.echo(f"    Sending via {name}...")
+                result = backend.send(test_event)
+                failed = failed or not result.success
+                click.echo(f"    {'✓' if result.success else '✗'} {result.message}")
+            if failed and not click.confirm(
+                "    Keep this notification configuration anyway?", default=True
+            ):
+                notifications_enabled = False
+                notification_backends = {}
 
     # ------------------------------------------------------------------
     # Section 6: Save configuration
@@ -4876,7 +4990,7 @@ def setup_wizard(ctx, config_path: Optional[Path]):
         if auto_self_update:
             click.echo("  ✓ Automatic weekly self-update")
         if notifications_enabled:
-            click.echo("  ✓ Email notifications")
+            click.echo(f"  ✓ Notifications ({', '.join(notification_backends) or 'none'})")
         if auto_process_flights or auto_update_navdata:
             click.echo("\nInsert your SD card to trigger both.")
         click.echo("Monitor progress:")
@@ -5067,6 +5181,33 @@ def config_migrate(ctx, legacy_config: Path, output_file: Optional[Path]):
 # Notifications
 # ============================================================================
 
+@cli.group('cards', hidden=True)
+def cards_group():
+    """Housekeeping for the unattended card jobs (used by the systemd units)."""
+
+
+@cards_group.command('release-abandoned')
+@click.pass_context
+def cards_release_abandoned(ctx):
+    """
+    Finish with cards whose last job was killed before it could clean up (SIGKILL, out of
+    memory): unmount them and send the card email. Cards a live job is using are left alone.
+    Run by the units' ExecStopPost; does nothing when every job finished normally.
+    """
+    from avcardtool.core.card_access import release_abandoned
+    cfg = ctx.obj['config']
+    if cfg.system.dry_run:
+        return
+    log = logging.getLogger("avcardtool.cards")
+    try:
+        count = release_abandoned(cfg.system.data_dir, log, notifier=lambda: _notification_manager(cfg))
+    except Exception:
+        log.exception("Releasing abandoned cards failed")
+        return
+    if count:
+        log.info(f"Finished with {count} card(s) left by a job that did not end normally")
+
+
 @cli.command('notify-test')
 @click.pass_context
 def notify_test(ctx):
@@ -5090,7 +5231,8 @@ def notify_test(ctx):
         sys.exit(1)
     if not manager.backends:
         click.echo("No notification backends are enabled.", err=True)
-        click.echo("Configure notifications.backends.email in your config file.", err=True)
+        click.echo("Configure notifications.backends.email or notifications.backends.ntfy "
+                   "in your config file.", err=True)
         sys.exit(1)
 
     # Surface configuration problems before attempting delivery

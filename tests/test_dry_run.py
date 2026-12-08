@@ -442,13 +442,13 @@ def _systemd_commands():
     unit_dir = Path(__file__).parent.parent / "systemd"
     for unit in sorted(unit_dir.glob("*.service")):
         for line in unit.read_text().splitlines():
-            m = re.match(r"ExecStart=\S*/avcardtool\s+(.*)", line)
+            m = re.match(r"Exec\w*=-?\S*/avcardtool\s+(.*)", line)
             if m:
                 words = [w for w in m.group(1).split() if not w.startswith(("/", "-"))]
                 yield pytest.param(words, id=f"{unit.name}: {' '.join(words)}")
 
 
-@pytest.mark.parametrize("words", _systemd_commands())
+@pytest.mark.parametrize("words", list(_systemd_commands()))
 def test_systemd_exec_commands_are_registered(words):
     """A unit running `avcardtool navdata auto-update` fails silently if the
     command isn't registered (as happened when its decorator was dropped)."""

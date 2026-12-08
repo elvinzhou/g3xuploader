@@ -1,6 +1,7 @@
 """One-card firmware cycle: GTN Xi on its own database card, confirmation link, navdata block."""
 
 import http.client
+import logging
 import json
 import threading
 from datetime import datetime, timedelta
@@ -21,7 +22,7 @@ from avcardtool.firmware.registry import PRODUCTS
 from avcardtool.firmware.state import FirmwareState
 from test_firmware import (  # noqa: F401  (fixtures and helpers shared with the main firmware tests)
     GTN_MARKER, FakeDetector, FakeManager, cfg_for, fake_env, make_card, make_g3x_pkg,
-    make_gtn_pkg, no_network, release, sd, tree,
+    make_gtn_pkg, no_network, release, sd, tree, tree_without_locks,
 )
 
 GTN = PRODUCTS["gtn_xi"]
@@ -43,12 +44,11 @@ def make_db_card(tmp_path, name="dbcard"):
 
 
 @pytest.fixture
-def env(tmp_path, fake_env, monkeypatch):
-    monkeypatch.setattr(fw_auto, "_is_mounted_readonly", lambda d: False)
+def env(tmp_path, fake_env):
     pkg = make_gtn_pkg(tmp_path)
     card = make_db_card(tmp_path)
     fake_env.cards = [sd("/dev/sda1", card, SERIAL)]
-    return SimpleNamespace(tmp=tmp_path, pkg=pkg, card=card, det=fake_env)
+    return SimpleNamespace(tmp=tmp_path, pkg=pkg, card=card, det=fake_env, system=fake_env.system)
 
 
 def state_of(tmp_path):
@@ -233,11 +233,12 @@ def test_failed_confirmation_notice_is_retried_and_reminded_weekly(env):
 
 def test_dry_run_writes_nothing_anywhere(env):
     set_baseline(env.tmp)
-    snapshot = tree(env.tmp)
+    snapshot = tree_without_locks(env.tmp)
     mgr = FakeManager()
     cfg = cfg_for(env.tmp, dry_run=True, **ONLY_GTN)
     assert fw_auto.run_firmware_auto_update(cfg, None, mock.Mock(), mgr) == []
-    assert tree(env.tmp) == snapshot and mgr.events == []
+    assert tree_without_locks(env.tmp) == snapshot and mgr.events == []
+    assert env.system.is_mounted("/dev/sda1")              # found mounted: a dry run leaves it so
 
 
 # ---------------------------------------------------------------------------
@@ -251,7 +252,8 @@ def _pending(tmp_path):
     st.save()
 
 
-def test_navdata_auto_update_skips_blocked_card(tmp_path):
+def test_navdata_auto_update_skips_blocked_card(tmp_path, fake_system):
+    from avcardtool.core.card_access import JOB_NAVDATA, CardRun
     _pending(tmp_path)
     cfg = Config(config_path=None)
     cfg.system.data_dir = str(tmp_path / "data")
@@ -261,9 +263,10 @@ def test_navdata_auto_update_skips_blocked_card(tmp_path):
     with mock.patch("avcardtool.navdata.garmin.auth.GarminAuth.ensure_authenticated", return_value=True), \
             mock.patch("avcardtool.navdata.garmin.api.FlyGarminAPI.list_aircraft", return_value=[aircraft]), \
             mock.patch("avcardtool.navdata.sdcard.SDCardDetector.scan_for_cards", return_value=[card]), \
-            mock.patch("avcardtool.core.utils._is_mounted_readonly", side_effect=AssertionError("touched")), \
-            mock.patch.object(cli_mod, "_resolve_target_db_type", side_effect=AssertionError("not skipped")):
-        cli_mod._navdata_auto_update_impl(ctx, None)
+            mock.patch.object(cli_mod, "_resolve_target_db_type", side_effect=AssertionError("not skipped")), \
+            CardRun(cfg.system.data_dir, JOB_NAVDATA, mock.Mock()) as run:
+        cli_mod._navdata_auto_update_impl(ctx, None, run)
+    assert fake_system.events == []                         # never mounted
 
 
 def test_manual_navdata_install_refuses_blocked_card(tmp_path):
@@ -288,9 +291,11 @@ def written_card(env):
 
 
 def restore(env):
+    from avcardtool.core.card_access import JOB_NAVDATA, CardRun
     cfg = cfg_for(env.tmp)
-    tracker, restored = fw_auto.run_restore_pass(cfg, None, mock.Mock())
-    return tracker, restored
+    log = logging.getLogger("test.restore")
+    with CardRun(cfg.system.data_dir, JOB_NAVDATA, log) as run:
+        return fw_auto.run_restore_pass(cfg, None, log, run)
 
 
 def test_confirm_restores_identity_files_and_lifts_the_block(env):
@@ -302,7 +307,7 @@ def test_confirm_restores_identity_files_and_lifts_the_block(env):
     assert state_of(env.tmp).navdata_blocked(SERIAL) is None
     assert cli_mod._navdata_block_reason(cfg_for(env.tmp), SERIAL) is None
 
-    tracker, restored = restore(env)
+    restored = restore(env)
     assert restored == {SERIAL}
     assert tree(env.card) == IDENTITY                      # loader files gone, identity files back, no databases
     assert state_of(env.tmp).restore_items() == []
@@ -318,18 +323,18 @@ def test_confirm_restores_identity_files_and_lifts_the_block(env):
                         cfg_for(env.tmp).firmware, restored).action == "skip"
 
 
-def test_prestep_leaves_mounts_for_navdata_until_released(env, monkeypatch):
+def test_prestep_mounts_an_unmounted_card_and_unmounts_it_when_done(env):
     written_card(env)
     st = state_of(env.tmp)
     st.confirm(SERIAL, "gtn_xi")
     st.save()
-    env.det.cards = [sd("/dev/sdb1", None, SERIAL)]          # found unmounted
-    monkeypatch.setattr(fw_auto, "resolve_device_mount_point", lambda dev, readonly=True: env.card)
-    monkeypatch.setattr(fw_auto, "_is_mounted_readonly", lambda d: True)
-    tracker, restored = restore(env)
-    assert restored == {SERIAL} and env.det.unmounted == []     # still mounted for navdata
-    tracker.release()
-    assert env.det.unmounted == [str(env.card)]
+    env.det.cards = [sd("/dev/sdb1", env.card, SERIAL, mounted=None)]      # found unmounted
+    env.system.events.clear()
+    restored = restore(env)
+    assert restored == {SERIAL} and tree(env.card) == IDENTITY
+    # navdata mounts it again itself: nothing stays mounted between the steps
+    assert env.system.events == [("mount", "/dev/sdb1", True), ("unmount", "/dev/sdb1", True),
+                                 ("mount", "/dev/sdb1", False), ("unmount", "/dev/sdb1", False)]
 
 
 def test_cancel_declines_the_version_until_a_newer_one(env):
@@ -339,7 +344,7 @@ def test_cancel_declines_the_version_until_a_newer_one(env):
     st.save()
     st = state_of(env.tmp)
     assert st.installed_version(SERIAL, "gtn_xi") == "21.00" and st.is_declined(SERIAL, "gtn_xi", "21.12")
-    _t, restored = restore(env)
+    restored = restore(env)
     assert tree(env.card) == IDENTITY and restored == {SERIAL}
 
     before = tree(env.card)
@@ -357,7 +362,7 @@ def test_restore_never_erases_a_card_that_has_databases(env):
     st.confirm(SERIAL, "gtn_xi")
     st.save()
     before = tree(env.card)                                    # still a full database card
-    _t, restored = restore(env)
+    restored = restore(env)
     assert tree(env.card) == before and restored == set()
     assert state_of(env.tmp).restore_items() == []
 

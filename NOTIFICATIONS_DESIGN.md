@@ -96,8 +96,8 @@ sleep loop with a systemd timer (§6).
      │  • (phase 3) on-disk outbox for offline │
      └────────────────────┬────────────────────┘
                           ▼
-                    email (SMTP)
-          (future: ntfy, webhook, pushover, …)
+             email (SMTP)   ntfy (HTTP)
+          (future: webhook, pushover, …)
 ```
 
 Module layout mirrors the existing uploader pattern
@@ -111,8 +111,9 @@ src/avcardtool/notifications/
 ├── manager.py         # NotificationManager
 ├── events.py          # pure builder functions: pipeline data → NotificationEvent
 └── backends/
-    ├── __init__.py    # BACKENDS registry: {"email": EmailBackend}
-    └── email_smtp.py  # stdlib smtplib/ssl — the only backend for now
+    ├── __init__.py    # BACKENDS registry: {"email": EmailBackend, "ntfy": NtfyBackend}
+    ├── email_smtp.py  # stdlib smtplib/ssl
+    └── ntfy.py        # one JSON POST per event (requests); severity -> priority
 ```
 
 Even with a single backend, the manager/ABC split earns its keep: event
@@ -194,6 +195,8 @@ New top-level `notifications` section in `config.json`, with a
     "firmware_card_written": true,
     "firmware_update_failed": true,
     "firmware_confirm_needed": true,
+    "card_safe_to_remove": true,
+    "card_do_not_remove": true,
     "garmin_auth_expired": true,
     "processing_error": true
   },
@@ -400,7 +403,7 @@ instead of finding out in the run-up.
 
 **Phase 3 — robustness + long tail (only as demand appears)**
 1. Offline outbox with drain-on-next-run (§6).
-2. Additional backends (ntfy, generic webhook, Pushover, Telegram) — one
+2. Additional backends (ntfy: done; generic webhook, Pushover, Telegram) — one
    file + registry entry each, per §3.
 3. Optional extras: per-backend `min_severity`, weekly "still alive, all
    current" heartbeat (default off).

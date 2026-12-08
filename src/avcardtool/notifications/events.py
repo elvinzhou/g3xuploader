@@ -430,3 +430,72 @@ def build_firmware_confirm_needed_event(
         body="\n".join(lines),
         data={"product": product_name, "version": version, "reminder": reminder},
     )
+
+
+def build_card_removal_event(
+    device: str,
+    avionics: Optional[str] = None,
+    aircraft: Optional[str] = None,
+    label: Optional[str] = None,
+    size: Optional[str] = None,
+    volume_id: Optional[str] = None,
+    done: Optional[List[str]] = None,
+    problems: Optional[List[str]] = None,
+    unmount_error: Optional[str] = None,
+    exchanged: bool = False,
+) -> NotificationEvent:
+    """
+    Tell the user that the last job is done with a card: it can be taken out
+    (``card_safe_to_remove``) or, with ``unmount_error``, it must stay in (``card_do_not_remove``).
+    ``exchanged``: the error is that the card was swapped while mounted; it says what to do.
+
+    "Safe to remove" is only about pulling the card; nothing here may suggest more than that.
+    """
+    done, problems = done or [], problems or []
+    name = f"{avionics} card" if avionics else "SD card"
+    if aircraft:
+        name += f" ({aircraft})"
+    if not avionics and label:
+        name += f' "{label}"'
+
+    details = [f'label "{label}"'] if label else []
+    details += [size] if size else []
+    details += [f"volume {volume_id}"] if volume_id else []
+    details.append(f"reader {device}")
+    lines = [f"{name}: {', '.join(details)}", ""]
+
+    if unmount_error and exchanged:
+        event_type, severity = "card_do_not_remove", Severity.ERROR
+        title = f"Card changed or reader reset while in use: {name}"
+        lines += ["The reader reported a new medium while this card was mounted. The card was taken out or "
+                  "exchanged, or the reader reset by itself. It could not be unmounted safely: check this "
+                  "card before using it, it may be damaged.", "", f"What happened: {unmount_error}", ""]
+    elif unmount_error:
+        event_type, severity = "card_do_not_remove", Severity.ERROR
+        title = f"Do NOT remove yet: {name}"
+        lines += ["The card could not be unmounted. Pulling it now can damage it.", "", f"Reason: {unmount_error}", ""]
+    elif problems:
+        event_type, severity = "card_safe_to_remove", Severity.WARNING
+        title = f"Can be removed, but check it before use: {name}"
+        lines += ["The card is unmounted and can be taken out, but there were problems. Do not fly with it "
+                  "until they are resolved.", ""]
+    else:
+        event_type, severity = "card_safe_to_remove", Severity.INFO
+        title = f"Safe to remove: {name}"
+        lines += ["The card is unmounted and can be taken out.", ""]
+
+    if problems:
+        lines += ["Problems:"] + [f"  - {p}" for p in problems] + [""]
+    if done:
+        lines += ["What was done:"] + [f"  - {d}" for d in done] + [""]
+    if not unmount_error:
+        lines.append("This message is only about taking the card out; check the databases on the avionics as usual.")
+
+    return NotificationEvent(
+        event_type=event_type,
+        severity=severity,
+        title=title,
+        body="\n".join(lines).strip(),
+        data={"device": device, "avionics": avionics, "aircraft": aircraft, "volume_id": volume_id,
+              "done": done, "problems": problems, "unmount_error": unmount_error},
+    )

@@ -254,11 +254,11 @@ Firmware events (email, under `notifications.events`, all `true` by default): `f
 `firmware_confirm_needed` (WARNING: GTN database card holds the loader; asks for confirmation) and
 `firmware_update_failed` (ERROR: a firmware run ended with errors).
 
-### Email Notifications
+### Notifications (Email or ntfy)
 
-> **Enable email notifications?** *(default: No)*
+> **Enable notifications?** *(default: No)* → **Send them by** `ntfy` / `email` / `both`
 
-If enabled, avcardtool emails you after each automatic run: flight-log
+If enabled, avcardtool notifies you after each automatic run: flight-log
 summaries with the final Hobbs/Tach times and per-service upload results,
 navdata install reports (old cycle → new cycle, effective dates), and
 alerts when something needs attention — most importantly when the
@@ -278,6 +278,37 @@ works before the first real notification. You can re-test any time with
 `avcardtool notify-test`. Severity is encoded in the subject prefix
 (`[AVCardTool]`, `[AVCardTool WARNING]`, `[AVCardTool ERROR]`) for easy
 inbox filtering.
+
+#### ntfy push notifications
+
+Every notification (flight logs, navdata, firmware, "safe to remove", alerts) can go to
+[ntfy](https://ntfy.sh) instead of, or as well as, email. Install the ntfy app, subscribe to
+your topic, and set in the config file:
+
+```json
+"notifications": {
+  "enabled": true,
+  "backends": {
+    "email": {"enabled": false},
+    "ntfy": {
+      "enabled": true,
+      "server": "https://ntfy.sh",
+      "topic": "avcardtool-<long random name>",
+      "token": ""
+    }
+  }
+}
+```
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `server` | `https://ntfy.sh` | Or your own ntfy server. Plain `http://` only for a server on the same machine |
+| `topic` | — | Required. On ntfy.sh anyone who knows the name can read it: keep it long and random (the wizard suggests one) |
+| `token` | — | Access token for a protected topic (`Authorization: Bearer`) |
+| `username` / `password` | — | Instead of `token`, for servers with user accounts |
+
+Severity sets the ntfy priority (info 3, warning 4, error 5), so "Do NOT remove yet" and
+failed updates stand out. Messages longer than ntfy's 4 KB limit are cut short.
 
 ### Saving Configuration
 
@@ -422,11 +453,22 @@ When an SD card is inserted:
 4. **Navdata updates** are automatically checked and installed, then the **avionics firmware** step
    runs for the card (see [Firmware Updates](#firmware-updates)).
 5. **Notifications** (if enabled) email you the results.
+6. **The card is unmounted** as soon as no job needs it any more, and one email per insert says
+   either **"Safe to remove"** (it is unmounted) or **"Do NOT remove yet"** (it could not be unmounted,
+   with the reason and what to do). "Safe to remove" only means the card can be pulled without damaging
+   it; it says nothing about whether the databases on it are fit to fly with.
+
+Cards are mounted only while a job reads or writes them: read-only to look, read-write only to
+write (never during downloads or uploads), and unmounted afterwards. A card that is in use by another
+avcardtool job is waited for, never pulled from under it. Nothing is written to a card that is not
+the one that was identified (the reader reported a new medium, or the volume ID changed), and a card
+the kernel made read-only after filesystem errors is not remounted for writing.
 
 Cards left in the reader stay current: `avcardtool-navdata-check.timer`
-re-runs the navdata check and the firmware step daily at ~03:00 across all mounted cards
-(`Persistent=true` catches up after a power-off), so a new cycle published
-overnight is installed before a morning flight.
+re-runs the navdata check and the firmware step daily at ~03:00 across all inserted cards, mounted
+or not (`Persistent=true` catches up after a power-off), so a new cycle published
+overnight is installed before a morning flight. The daily run emails about a card only if it wrote
+to it or could not unmount it.
 
 View logs:
 ```bash

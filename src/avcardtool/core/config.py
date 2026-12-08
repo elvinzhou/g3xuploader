@@ -138,6 +138,8 @@ class NotificationsConfig:
         "firmware_card_written": True,
         "firmware_update_failed": True,
         "firmware_confirm_needed": True,
+        "card_safe_to_remove": True,
+        "card_do_not_remove": True,
         "garmin_auth_expired": True,
         "processing_error": True,
     })
@@ -541,6 +543,12 @@ class Config:
                 "password": "your-app-password",
                 "from_addr": "your-email@example.com",
                 "to_addrs": ["your-email@example.com"]
+            },
+            "ntfy": {
+                "enabled": False,
+                "server": "https://ntfy.sh",
+                "topic": "avcardtool-your-unguessable-topic",
+                "token": ""
             }
         }
 

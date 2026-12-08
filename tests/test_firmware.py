@@ -111,6 +111,14 @@ def tree(card: Path):
     return {p.relative_to(card).as_posix(): p.read_bytes() for p in sorted(card.rglob("*")) if p.is_file()}
 
 
+def tree_without_locks(root: Path):
+    """tree(), less the empty lock files card jobs keep in data/cards (also in a dry run)."""
+    files = tree(root)
+    locks = {k for k in files if k.startswith("data/cards/") and k.endswith((".lock", ".mutex", ".jobs"))}
+    assert all(files[k] == b"" for k in locks)
+    return {k: v for k, v in files.items() if k not in locks}
+
+
 class FakeManager:
     def __init__(self, ok=True):
         self.events, self.ok, self.dry_run = [], ok, False
@@ -694,35 +702,40 @@ def test_cli_install_dry_run_writes_nothing(tmp_path):
 
 class FakeDetector:
     cards = []
-    unmounted = []
 
     def scan_for_cards(self):
         return list(type(self).cards)
 
-    def unmount_card(self, mount_point):
-        type(self).unmounted.append(mount_point)
+
+_SYSTEM = None      # the fake_system of the running test; sd() registers cards in it
 
 
-def sd(dev, mount, volume="ABCD-1234"):
-    return SDCardInfo(device_path=dev, mount_point=str(mount) if mount else None, label="", filesystem="vfat",
+def sd(dev, card, volume="ABCD-1234", mounted="rw"):
+    """A card in reader ``dev`` whose files are in ``card``; mounted "rw", "ro" or not (None)."""
+    if _SYSTEM is not None:
+        _SYSTEM.add(dev, card, uuid=volume, mounted=mounted)
+    return SDCardInfo(device_path=dev, mount_point=str(card) if mounted else None, label="", filesystem="vfat",
                       size_bytes=8 << 30, free_bytes=4 << 30, volume_id=volume, is_garmin=False)
 
 
 @pytest.fixture
-def fake_env(monkeypatch):
-    FakeDetector.cards, FakeDetector.unmounted = [], []
+def fake_env(monkeypatch, fake_system):
+    global _SYSTEM
+    _SYSTEM = fake_system
+    FakeDetector.cards = []
+    FakeDetector.system = fake_system
     monkeypatch.setattr(fw_auto, "SDCardDetector", FakeDetector)
     monkeypatch.setattr(fw_auto, "fetch_release",
                         lambda product, url=None: release(product.key, "10.00" if product.key == "g3x_touch" else "21.12"))
-    return FakeDetector
+    yield FakeDetector
+    _SYSTEM = None
 
 
-def test_auto_updates_g3x_card_and_notifies(tmp_path, fake_env, monkeypatch):
+def test_auto_updates_g3x_card_and_notifies(tmp_path, fake_env):
     make_g3x_pkg(tmp_path)
     make_gtn_pkg(tmp_path)
     card = make_card(tmp_path, log=log_header("9.52"))
     fake_env.cards = [sd("/dev/sda1", card)]
-    monkeypatch.setattr(fw_auto, "_is_mounted_readonly", lambda d: False)
     mgr = FakeManager()
     issues = fw_auto.run_firmware_auto_update(cfg_for(tmp_path), None, mock.Mock(), mgr)
     assert issues == []
@@ -731,54 +744,48 @@ def test_auto_updates_g3x_card_and_notifies(tmp_path, fake_env, monkeypatch):
     assert types.count("firmware_available") == 2 and types.count("firmware_card_written") == 1
     written = next(e for e in mgr.events if e.event_type == "firmware_card_written")
     assert "confirm" in written.body and "ABCD-1234" in written.body
-    assert fake_env.unmounted == []                    # was mounted rw by the system: left alone
+    # Mounted read-write by the system: remounted fresh to write, and unmounted at the end.
+    assert not fake_env.system.is_mounted("/dev/sda1")
+    assert ("mount", "/dev/sda1", False) in fake_env.system.events
+    assert types[-1] == "card_safe_to_remove"                       # it wrote, so the daily run says so
+    assert types.index("firmware_card_written") < types.index("card_safe_to_remove")
 
 
-def test_auto_unmounted_card_is_inspected_ro_remounted_rw_and_unmounted(tmp_path, fake_env, monkeypatch):
+def test_auto_unmounted_card_is_inspected_ro_remounted_rw_and_unmounted(tmp_path, fake_env):
     make_g3x_pkg(tmp_path)
     make_gtn_pkg(tmp_path)
     card = make_card(tmp_path, log=log_header("9.52"))
-    fake_env.cards = [sd("/dev/sdb1", None)]
-    calls = []
-
-    def resolve(dev, readonly=True):
-        calls.append(readonly)
-        return card
-
-    monkeypatch.setattr(fw_auto, "resolve_device_mount_point", resolve)
-    monkeypatch.setattr(fw_auto, "_is_mounted_readonly", lambda d: True)
+    fake_env.cards = [sd("/dev/sdb1", card, mounted=None)]
     issues = fw_auto.run_firmware_auto_update(cfg_for(tmp_path), None, mock.Mock(), FakeManager())
-    assert issues == [] and calls == [True, False]
+    assert issues == []
     assert (card / "Garmin" / "B.GCD").exists()
-    assert fake_env.unmounted == [str(card)]
+    assert fake_env.system.events == [("mount", "/dev/sdb1", True), ("unmount", "/dev/sdb1", True),
+                                      ("mount", "/dev/sdb1", False), ("unmount", "/dev/sdb1", False)]
 
 
-def test_auto_nothing_to_write_does_not_remount_rw(tmp_path, fake_env, monkeypatch):
+def test_auto_nothing_to_write_does_not_remount_rw(tmp_path, fake_env):
     make_g3x_pkg(tmp_path)
     make_gtn_pkg(tmp_path)
     card = make_card(tmp_path, log=log_header("10.00"))
-    fake_env.cards = [sd("/dev/sdb1", None)]
-    calls = []
-    monkeypatch.setattr(fw_auto, "resolve_device_mount_point",
-                        lambda dev, readonly=True: calls.append(readonly) or card)
-    monkeypatch.setattr(fw_auto, "_is_mounted_readonly", lambda d: True)
-    fw_auto.run_firmware_auto_update(cfg_for(tmp_path), None, mock.Mock(), None)
-    assert calls == [True]
-    assert fake_env.unmounted == [str(card)]
+    fake_env.cards = [sd("/dev/sdb1", card, mounted=None)]
+    mgr = FakeManager()
+    fw_auto.run_firmware_auto_update(cfg_for(tmp_path), None, mock.Mock(), mgr)
+    assert fake_env.system.events == [("mount", "/dev/sdb1", True), ("unmount", "/dev/sdb1", True)]
+    assert "card_safe_to_remove" not in [e.event_type for e in mgr.events]   # daily run, nothing written
 
 
-def test_auto_device_argument_only_considers_that_device(tmp_path, fake_env, monkeypatch):
+def test_auto_device_argument_only_considers_that_device(tmp_path, fake_env):
     make_g3x_pkg(tmp_path)
     make_gtn_pkg(tmp_path)
     a = make_card(tmp_path, name="a", log=log_header("9.52"))
     b = make_card(tmp_path, name="b", log=log_header("9.52"))
     fake_env.cards = [sd("/dev/sda1", a), sd("/dev/sdb1", b)]
-    monkeypatch.setattr(fw_auto, "_is_mounted_readonly", lambda d: False)
     fw_auto.run_firmware_auto_update(cfg_for(tmp_path), Path("/dev/sdb1"), mock.Mock(), None)
     assert (b / "Garmin").exists() and not (a / "Garmin").exists()
+    assert fake_env.system.is_mounted("/dev/sda1") and not fake_env.system.is_mounted("/dev/sdb1")
 
 
-def test_auto_never_touches_database_card(tmp_path, fake_env, monkeypatch):
+def test_auto_never_touches_database_card(tmp_path, fake_env):
     make_g3x_pkg(tmp_path)
     make_gtn_pkg(tmp_path)
     card = make_card(tmp_path, log=log_header("10.00"))
@@ -786,10 +793,10 @@ def test_auto_never_touches_database_card(tmp_path, fake_env, monkeypatch):
     (card / "ldr_sys").mkdir()
     (card / "ldr_sys" / "avtn_db.bin").write_bytes(b"d")
     fake_env.cards = [sd("/dev/sda1", card)]
-    monkeypatch.setattr(fw_auto, "_is_mounted_readonly", lambda d: False)
     before = tree(card)
     fw_auto.run_firmware_auto_update(cfg_for(tmp_path), None, mock.Mock(), FakeManager())
     assert tree(card) == before
+    assert ("mount", "/dev/sda1", False) not in fake_env.system.events     # never opened for writing
 
 
 def test_auto_auto_install_off_never_scans_cards(tmp_path, fake_env, monkeypatch):
@@ -812,17 +819,17 @@ def test_auto_disabled_product_and_disabled_feature(tmp_path, fake_env):
     assert fetched == ["g3x_touch"]
 
 
-def test_auto_failure_is_reported_once_and_never_raises(tmp_path, fake_env, monkeypatch):
+def test_auto_failure_is_reported_once_and_never_raises(tmp_path, fake_env):
     pkg = make_g3x_pkg(tmp_path)
     make_gtn_pkg(tmp_path)
     card = make_card(tmp_path, log=log_header("9.52"))
     fake_env.cards = [sd("/dev/sda1", card)]
-    monkeypatch.setattr(fw_auto, "_is_mounted_readonly", lambda d: False)
     (pkg.image_dir / "Garmin" / "A.GCD").write_bytes(b"X" * 100)       # corrupt cache
     mgr = FakeManager()
     issues = fw_auto.run_firmware_auto_update(cfg_for(tmp_path), None, mock.Mock(), mgr)
     assert any(sev == "ERROR" for sev, _ in issues)
     assert [e.event_type for e in mgr.events].count("firmware_update_failed") == 1
+    assert not fake_env.system.is_mounted("/dev/sda1")                   # unmounted after the failure too
 
     with mock.patch.object(fw_auto, "_run", side_effect=RuntimeError("boom")):
         issues = fw_auto.run_firmware_auto_update(cfg_for(tmp_path), None, mock.Mock(), mgr)
@@ -834,7 +841,6 @@ def test_auto_network_failure_is_a_warning_and_cache_is_still_used(tmp_path, fak
     make_gtn_pkg(tmp_path)
     card = make_card(tmp_path, log=log_header("9.52"))
     fake_env.cards = [sd("/dev/sda1", card)]
-    monkeypatch.setattr(fw_auto, "_is_mounted_readonly", lambda d: False)
     monkeypatch.setattr(fw_auto, "fetch_release", mock.Mock(side_effect=FirmwareNetworkError("offline")))
     mgr = FakeManager()
     issues = fw_auto.run_firmware_auto_update(cfg_for(tmp_path), None, mock.Mock(), mgr)
@@ -847,20 +853,20 @@ def test_auto_dry_run_writes_nothing(tmp_path, fake_env, monkeypatch):
     make_g3x_pkg(tmp_path)
     make_gtn_pkg(tmp_path)
     card = make_card(tmp_path, log=log_header("9.52"))
-    fake_env.cards = [sd("/dev/sdb1", None)]
-    monkeypatch.setattr(fw_auto, "resolve_device_mount_point", lambda dev, readonly=True: card)
-    monkeypatch.setattr(fw_auto, "_is_mounted_readonly",
-                        lambda d: (_ for _ in ()).throw(AssertionError("no rw remount in dry run")))
+    fake_env.cards = [sd("/dev/sdb1", card, mounted=None)]
     ensure = mock.Mock(side_effect=AssertionError("no download in dry run"))
     monkeypatch.setattr(fw_auto, "ensure_package", ensure)
     # a version that is not cached yet: dry run must only report it
     monkeypatch.setattr(fw_auto, "fetch_release", lambda p, u=None: release(p.key, "99.00"))
     mgr = FakeManager()
-    snapshot = tree(tmp_path)
+
+    before = tree_without_locks(tmp_path)
     issues = fw_auto.run_firmware_auto_update(cfg_for(tmp_path, dry_run=True), None, mock.Mock(), mgr)
     assert issues == [] and mgr.events == []
-    assert tree(tmp_path) == snapshot                       # card, cache and state untouched
+    assert tree_without_locks(tmp_path) == before            # card, cache and state untouched
     assert not (tmp_path / "data" / "firmware" / "state.json").exists()
+    # read-only only, and the mount it made is undone
+    assert fake_env.system.events == [("mount", "/dev/sdb1", True), ("unmount", "/dev/sdb1", True)]
 
 
 # ---------------------------------------------------------------------------
