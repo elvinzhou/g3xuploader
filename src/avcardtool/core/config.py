@@ -543,6 +543,12 @@ class Config:
                 "password": "your-app-password",
                 "from_addr": "your-email@example.com",
                 "to_addrs": ["your-email@example.com"]
+            },
+            "ntfy": {
+                "enabled": False,
+                "server": "https://ntfy.sh",
+                "topic": "avcardtool-your-unguessable-topic",
+                "token": ""
             }
         }
 

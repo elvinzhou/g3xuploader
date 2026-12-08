@@ -38,6 +38,8 @@ def no_real_cards_or_mail(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(subprocess, "Popen", Popen)
     monkeypatch.setattr(smtplib, "SMTP", no_mail)
     monkeypatch.setattr(smtplib, "SMTP_SSL", no_mail)
+    from avcardtool.notifications.backends.ntfy import NtfyBackend
+    monkeypatch.setattr(NtfyBackend, "_post", no_mail)
     # Default config/data paths come from $HOME
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))

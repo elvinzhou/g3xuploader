@@ -4795,91 +4795,123 @@ def setup_wizard(ctx, config_path: Optional[Path]):
     )
 
     # ------------------------------------------------------------------
-    # Section 5: Email notifications
+    # Section 5: Notifications (email, ntfy)
     # ------------------------------------------------------------------
-    click.echo("\n── Email Notifications ───────────────────────────────────")
+    click.echo("\n── Notifications ─────────────────────────────────────────")
     click.echo(
-        "\navcardtool can email you after flight logs are processed (with the\n"
-        "final Hobbs/Tach times and upload results) and when new database\n"
-        "cycles are installed to a card — plus alerts when something needs\n"
-        "attention, such as an expired flyGarmin login.\n"
+        "\navcardtool can notify you after flight logs are processed (with the\n"
+        "final Hobbs/Tach times and upload results), when new database cycles\n"
+        "are installed to a card, and when a card is safe to remove — plus\n"
+        "alerts when something needs attention, such as an expired flyGarmin\n"
+        "login. Notifications go by email, as ntfy push notifications to your\n"
+        "phone (https://ntfy.sh), or both.\n"
     )
 
-    notifications_enabled = click.confirm("Enable email notifications?", default=False)
+    notifications_enabled = click.confirm("Enable notifications?", default=False)
     notification_backends = {}
 
     if notifications_enabled:
-        click.echo(
-            "\n  Any SMTP provider works. Gmail accounts with 2FA need an App\n"
-            "  Password (https://myaccount.google.com/apppasswords) — your\n"
-            "  normal password will be rejected.\n"
+        channel = click.prompt(
+            "  Send them by", type=click.Choice(["ntfy", "email", "both"]), default="ntfy"
         )
-        smtp_host = click.prompt("  SMTP server", default="smtp.gmail.com")
-        smtp_port = click.prompt(
-            "  SMTP port (587 = STARTTLS, 465 = implicit TLS)", default=587, type=int
-        )
-        smtp_username = click.prompt(
-            "  SMTP username (usually your email address; empty for localhost relays)",
-            default="", show_default=False
-        )
-        smtp_password = _prompt_password("  SMTP password: ") if smtp_username else ""
-        from avcardtool.notifications.backends.email_smtp import normalize_password
-        if normalize_password(smtp_password, smtp_host) != smtp_password:
-            smtp_password = normalize_password(smtp_password, smtp_host)
-            click.echo("  (Removed the spaces from the Gmail app password — they're not part of it.)")
-        from_addr = click.prompt(
-            "  From address",
-            default=smtp_username if '@' in smtp_username else None
-        )
-        to_raw = click.prompt(
-            "  Send notifications to (comma-separated)",
-            default=smtp_username if '@' in smtp_username else None
-        )
-        to_addrs = [addr.strip() for addr in to_raw.split(',') if addr.strip()]
+        channels = ["ntfy", "email"] if channel == "both" else [channel]
 
-        notification_backends['email'] = {
-            'enabled': True,
-            'smtp_host': smtp_host,
-            'smtp_port': smtp_port,
-            # TLS always, except for localhost relays (mirrors the backend's
-            # policy of refusing plaintext to any remote host)
-            'use_tls': smtp_host not in ('localhost', '127.0.0.1', '::1'),
-            'username': smtp_username,
-            'password': smtp_password,
-            'from_addr': from_addr,
-            'to_addrs': to_addrs,
-        }
+        if "ntfy" in channels:
+            import secrets as _secrets
+            click.echo(
+                "\n  Install the ntfy app on your phone and subscribe to the topic below.\n"
+                "  On ntfy.sh anyone who knows a topic name can read it: keep the\n"
+                "  suggested random name, or use a reserved topic with an access token.\n"
+            )
+            ntfy_server = click.prompt("  ntfy server", default="https://ntfy.sh")
+            ntfy_topic = click.prompt(
+                "  Topic", default=f"avcardtool-{_secrets.token_urlsafe(12)}"
+            )
+            ntfy_token = _prompt_password(
+                "  Access token (empty if the topic needs none): "
+            )
+            notification_backends['ntfy'] = {
+                'enabled': True,
+                'server': ntfy_server.strip(),
+                'topic': ntfy_topic.strip(),
+                'token': (ntfy_token or "").strip(),
+            }
 
-        if click.confirm("\n  Send a test email now?", default=True):
+        if "email" in channels:
+            click.echo(
+                "\n  Any SMTP provider works. Gmail accounts with 2FA need an App\n"
+                "  Password (https://myaccount.google.com/apppasswords) — your\n"
+                "  normal password will be rejected.\n"
+            )
+            smtp_host = click.prompt("  SMTP server", default="smtp.gmail.com")
+            smtp_port = click.prompt(
+                "  SMTP port (587 = STARTTLS, 465 = implicit TLS)", default=587, type=int
+            )
+            smtp_username = click.prompt(
+                "  SMTP username (usually your email address; empty for localhost relays)",
+                default="", show_default=False
+            )
+            smtp_password = _prompt_password("  SMTP password: ") if smtp_username else ""
+            from avcardtool.notifications.backends.email_smtp import normalize_password
+            if normalize_password(smtp_password, smtp_host) != smtp_password:
+                smtp_password = normalize_password(smtp_password, smtp_host)
+                click.echo("  (Removed the spaces from the Gmail app password — they're not part of it.)")
+            from_addr = click.prompt(
+                "  From address",
+                default=smtp_username if '@' in smtp_username else None
+            )
+            to_raw = click.prompt(
+                "  Send notifications to (comma-separated)",
+                default=smtp_username if '@' in smtp_username else None
+            )
+            to_addrs = [addr.strip() for addr in to_raw.split(',') if addr.strip()]
+
+            notification_backends['email'] = {
+                'enabled': True,
+                'smtp_host': smtp_host,
+                'smtp_port': smtp_port,
+                # TLS always, except for localhost relays (mirrors the backend's
+                # policy of refusing plaintext to any remote host)
+                'use_tls': smtp_host not in ('localhost', '127.0.0.1', '::1'),
+                'username': smtp_username,
+                'password': smtp_password,
+                'from_addr': from_addr,
+                'to_addrs': to_addrs,
+            }
+
+
+        if click.confirm("\n  Send a test notification now?", default=True):
             import socket as _socket
-            from avcardtool.notifications.backends.email_smtp import EmailBackend
+            from avcardtool.notifications.backends import BACKENDS
             from avcardtool.notifications.base import NotificationEvent, Severity
 
-            backend = EmailBackend(notification_backends['email'])
-            problems = backend.validate_config()
-            if problems:
-                for problem in problems:
-                    click.echo(f"    ✗ {problem}")
-            else:
-                click.echo("    Sending...")
-                result = backend.send(NotificationEvent(
-                    event_type="test",
-                    severity=Severity.INFO,
-                    title="Test notification",
-                    body=(
-                        f"avcardtool setup on {_socket.gethostname()} can send email.\n"
-                        "Notification delivery is working."
-                    ),
-                ))
-                if result.success:
-                    click.echo(f"    ✓ {result.message}")
-                else:
-                    click.echo(f"    ✗ {result.message}")
-                    if not click.confirm(
-                        "    Keep this email configuration anyway?", default=True
-                    ):
-                        notifications_enabled = False
-                        notification_backends = {}
+            test_event = NotificationEvent(
+                event_type="test",
+                severity=Severity.INFO,
+                title="Test notification",
+                body=(
+                    f"avcardtool setup on {_socket.gethostname()} can send notifications.\n"
+                    "Notification delivery is working."
+                ),
+            )
+            failed = False
+            for name, backend_cfg in notification_backends.items():
+                backend = BACKENDS[name](backend_cfg)
+                problems = backend.validate_config()
+                if problems:
+                    failed = True
+                    for problem in problems:
+                        click.echo(f"    ✗ {problem}")
+                    continue
+                click.echo(f"    Sending via {name}...")
+                result = backend.send(test_event)
+                failed = failed or not result.success
+                click.echo(f"    {'✓' if result.success else '✗'} {result.message}")
+            if failed and not click.confirm(
+                "    Keep this notification configuration anyway?", default=True
+            ):
+                notifications_enabled = False
+                notification_backends = {}
 
     # ------------------------------------------------------------------
     # Section 6: Save configuration
@@ -4958,7 +4990,7 @@ def setup_wizard(ctx, config_path: Optional[Path]):
         if auto_self_update:
             click.echo("  ✓ Automatic weekly self-update")
         if notifications_enabled:
-            click.echo("  ✓ Email notifications")
+            click.echo(f"  ✓ Notifications ({', '.join(notification_backends) or 'none'})")
         if auto_process_flights or auto_update_navdata:
             click.echo("\nInsert your SD card to trigger both.")
         click.echo("Monitor progress:")
@@ -5199,7 +5231,8 @@ def notify_test(ctx):
         sys.exit(1)
     if not manager.backends:
         click.echo("No notification backends are enabled.", err=True)
-        click.echo("Configure notifications.backends.email in your config file.", err=True)
+        click.echo("Configure notifications.backends.email or notifications.backends.ntfy "
+                   "in your config file.", err=True)
         sys.exit(1)
 
     # Surface configuration problems before attempting delivery

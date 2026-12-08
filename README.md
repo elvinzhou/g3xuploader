@@ -254,11 +254,11 @@ Firmware events (email, under `notifications.events`, all `true` by default): `f
 `firmware_confirm_needed` (WARNING: GTN database card holds the loader; asks for confirmation) and
 `firmware_update_failed` (ERROR: a firmware run ended with errors).
 
-### Email Notifications
+### Notifications (Email or ntfy)
 
-> **Enable email notifications?** *(default: No)*
+> **Enable notifications?** *(default: No)* → **Send them by** `ntfy` / `email` / `both`
 
-If enabled, avcardtool emails you after each automatic run: flight-log
+If enabled, avcardtool notifies you after each automatic run: flight-log
 summaries with the final Hobbs/Tach times and per-service upload results,
 navdata install reports (old cycle → new cycle, effective dates), and
 alerts when something needs attention — most importantly when the
@@ -278,6 +278,37 @@ works before the first real notification. You can re-test any time with
 `avcardtool notify-test`. Severity is encoded in the subject prefix
 (`[AVCardTool]`, `[AVCardTool WARNING]`, `[AVCardTool ERROR]`) for easy
 inbox filtering.
+
+#### ntfy push notifications
+
+Every notification (flight logs, navdata, firmware, "safe to remove", alerts) can go to
+[ntfy](https://ntfy.sh) instead of, or as well as, email. Install the ntfy app, subscribe to
+your topic, and set in the config file:
+
+```json
+"notifications": {
+  "enabled": true,
+  "backends": {
+    "email": {"enabled": false},
+    "ntfy": {
+      "enabled": true,
+      "server": "https://ntfy.sh",
+      "topic": "avcardtool-<long random name>",
+      "token": ""
+    }
+  }
+}
+```
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `server` | `https://ntfy.sh` | Or your own ntfy server. Plain `http://` only for a server on the same machine |
+| `topic` | — | Required. On ntfy.sh anyone who knows the name can read it: keep it long and random (the wizard suggests one) |
+| `token` | — | Access token for a protected topic (`Authorization: Bearer`) |
+| `username` / `password` | — | Instead of `token`, for servers with user accounts |
+
+Severity sets the ntfy priority (info 3, warning 4, error 5), so "Do NOT remove yet" and
+failed updates stand out. Messages longer than ntfy's 4 KB limit are cut short.
 
 ### Saving Configuration
 
