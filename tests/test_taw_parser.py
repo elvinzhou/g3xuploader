@@ -305,8 +305,17 @@ from avcardtool.navdata.garmin import taw_parser as _taw_mod  # noqa: E402
 from avcardtool.navdata.garmin.taw_parser import TAWExtractor  # noqa: E402
 
 
+def _stored_payload(n):
+    """Random bytes that can't be mistaken for zlib data (CMF low nibble 0, not 8).
+
+    Plain os.urandom() starts with a valid zlib header about once in 500 runs, and the
+    extractor then (rightly) takes the decompress path instead of streaming.
+    """
+    return b"\x00" + os.urandom(n - 1)
+
+
 def test_large_raw_region_is_streamed_not_loaded(tmp_path, monkeypatch):
-    payload = os.urandom(300_000)
+    payload = _stored_payload(300_000)
     taw = tmp_path / "x.taw"
     taw.write_bytes(build_taw(regions=[(0x22, payload)]))   # terrain_9as.tdb
 
@@ -334,7 +343,7 @@ def test_large_zlib_region_still_decompressed(tmp_path, monkeypatch):
 
 
 def test_truncated_streamed_region_is_an_error(tmp_path, monkeypatch):
-    raw = build_taw(regions=[(0x22, os.urandom(100_000))])
+    raw = build_taw(regions=[(0x22, _stored_payload(100_000))])
     taw = tmp_path / "x.taw"
     taw.write_bytes(raw[:-60_000])  # cut mid-region (stop marker lost too)
 
