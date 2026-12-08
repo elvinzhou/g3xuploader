@@ -466,8 +466,10 @@ def build_card_removal_event(
 
     if unmount_error and exchanged:
         event_type, severity = "card_do_not_remove", Severity.ERROR
-        title = f"Card exchanged while it was in use: {name}"
-        lines += ["Check this card before using it: it may be damaged.", "", f"What happened: {unmount_error}", ""]
+        title = f"Card changed or reader reset while in use: {name}"
+        lines += ["The reader reported a new medium while this card was mounted. The card was taken out or "
+                  "exchanged, or the reader reset by itself. It could not be unmounted safely: check this "
+                  "card before using it, it may be damaged.", "", f"What happened: {unmount_error}", ""]
     elif unmount_error:
         event_type, severity = "card_do_not_remove", Severity.ERROR
         title = f"Do NOT remove yet: {name}"

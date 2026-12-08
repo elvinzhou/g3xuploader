@@ -34,7 +34,6 @@ from avcardtool.firmware.packages import (
 from avcardtool.firmware.registry import PRODUCTS, FirmwareError, Product
 from avcardtool.firmware.state import FirmwareState
 from avcardtool.navdata.sdcard import SDCardDetector
-from avcardtool.notifications.base import NotificationEvent
 
 Issue = Tuple[str, str]  # (severity, message), as in navdata auto-update
 
@@ -229,7 +228,8 @@ def _run(cfg, device: Optional[Path], log: logging.Logger, notify_manager, issue
         log.info("Firmware: no SD cards found.")
         return
 
-    written: List[NotificationEvent] = []
+    # Sent once the card is unmounted: events, and (serial, product key) confirm requests.
+    written: list = []
     for card in run.free_first(cards):
         used = run.card(card.device_path, (card.volume_id or "").strip())
         try:
@@ -244,14 +244,17 @@ def _run(cfg, device: Optional[Path], log: logging.Logger, notify_manager, issue
             used.problem(msg)
         # The card is unmounted: sending mail can take its time now.
         while written and notify_manager:
-            notify_manager.notify(written.pop(0))
-        if not dry_run:
-            cycle.send_due_notifications(cfg, FirmwareState(data_dir), notify_manager, log)
+            item = written.pop(0)
+            if isinstance(item, tuple):
+                cycle.send_confirm_needed(cfg, FirmwareState(data_dir), item[0], item[1], notify_manager)
+            else:
+                notify_manager.notify(item)
+        written.clear()
 
 
 def _handle_cycle(cfg, product: Product, pkg: PreparedPackage, decision, card, mount: Path,
                   serial: str, access: CardAccess, state: FirmwareState,
-                  log: logging.Logger, issues: List[Issue], dry_run: bool) -> None:
+                  log: logging.Logger, issues: List[Issue], dry_run: bool, written: list) -> None:
     """One-card cycle step for a database card (start, resume or just report)."""
     log.info(f"  {product.name} {pkg.version}: {decision.action} — {decision.reason}")
     if decision.action == "adopt_baseline":
@@ -283,6 +286,7 @@ def _handle_cycle(cfg, product: Product, pkg: PreparedPackage, decision, card, m
                             resume=(decision.action == "resume"), send=False)
         access.card.done.append(f"{product.name} software {pkg.version}: loader written, the databases were "
                                 f"removed; confirm once it is installed")
+        written.append((serial, product.key))
         log.info(f"  {product.name}: wrote {n} file(s); waiting for the pilot's confirmation")
     except (FirmwareError, RuntimeError, OSError) as e:
         msg = f"{product.name} {pkg.version} on {_card_label(card, mount)}: {e}"
@@ -292,7 +296,7 @@ def _handle_cycle(cfg, product: Product, pkg: PreparedPackage, decision, card, m
 
 
 def _process_card(cfg, card, packages: Dict[str, PreparedPackage], access: CardAccess,
-                  written: List[NotificationEvent], log: logging.Logger, issues: List[Issue], dry_run: bool,
+                  written: list, log: logging.Logger, issues: List[Issue], dry_run: bool,
                   state: Optional[FirmwareState] = None, restored: Optional[Set[str]] = None) -> None:
     """Update one card inside its locked section; events to send afterwards go to ``written``."""
     from avcardtool.notifications.events import build_firmware_card_written_event
@@ -317,7 +321,7 @@ def _process_card(cfg, card, packages: Dict[str, PreparedPackage], access: CardA
                                     fresh=getattr(pkg, "fresh", True))
             if decision.action != "n/a":
                 _handle_cycle(cfg, product, pkg, decision, card, mount, serial, access, state,
-                              log, issues, dry_run)
+                              log, issues, dry_run, written)
                 continue
         try:
             plan = plan_for_card(product, pkg, mount, remove_after_install=fw.remove_after_install,

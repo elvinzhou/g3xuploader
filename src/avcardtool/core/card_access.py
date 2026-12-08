@@ -29,7 +29,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional
 
-from avcardtool.core.utils import mount_device, resolve_device_mount_point, unmount_block_device
+from avcardtool.core.utils import mount_device, unmount_block_device
 
 try:
     import fcntl
@@ -45,6 +45,10 @@ MANAGED_ROOTS = ("/media/", "/run/media/")
 LOCK_WAIT = 3600.0                    # longest wait for another job to finish with a card
 FINAL_LOCK_WAIT = 60.0
 UNMOUNT_RETRY_DELAYS = (1, 2, 4, 8)   # seconds before each further attempt
+MOUNT_RETRY_DELAYS = (2, 5)           # after a udisks timeout or a device it cannot find yet
+# udisksctl errors seen with resetting readers; anything else is not worth retrying.
+TRANSIENT_MOUNT_ERRORS = ("Timeout was reached", "Error connecting to the udisks daemon",
+                          "Error looking up object for device")
 PARTNER_WAIT = 30.0                   # how long the first insert job waits for the other to start
 REPEAT_QUIET = 600.0                  # see _is_repeat()
 REPEAT_MAX = 3600.0
@@ -71,6 +75,7 @@ class Mount(NamedTuple):
     target: str
     source: str
     readonly: bool
+    id: Optional[str] = None      # the kernel's mount ID: a new mount gets a new one
 
     @property
     def managed(self) -> bool:
@@ -79,7 +84,7 @@ class Mount(NamedTuple):
 
 def list_mounts(device: Optional[Path] = None) -> List[Mount]:
     """Current mounts (of one device). Raises RuntimeError if they cannot be listed."""
-    cmd = ['findmnt', '-J', '-l', '-o', 'TARGET,SOURCE,OPTIONS']
+    cmd = ['findmnt', '-J', '-l', '-o', 'TARGET,SOURCE,OPTIONS,ID']
     if device is not None:
         cmd += ['-S', str(device)]
     try:
@@ -90,7 +95,8 @@ def list_mounts(device: Optional[Path] = None) -> List[Mount]:
     found: Dict[str, Mount] = {}
     for r in rows:      # a sandboxed unit lists each mount twice
         options = (r.get('options') or '').split(',')
-        found[r['target']] = Mount(r['target'], (r.get('source') or '').split('[')[0], 'ro' in options)
+        mount_id = str(r['id']) if r.get('id') is not None else None
+        found[r['target']] = Mount(r['target'], (r.get('source') or '').split('[')[0], 'ro' in options, mount_id)
     return list(found.values())
 
 
@@ -168,6 +174,19 @@ def _different(a: Optional[str], b: Optional[str]) -> bool:
     """True when both are FAT volume IDs (XXXX-XXXX) and they differ."""
     pattern = r'[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$'
     return bool(a and b and re.match(pattern, a) and re.match(pattern, b) and a.upper() != b.upper())
+
+
+def mount_with_retries(device: Path, readonly: bool, log: Optional[logging.Logger] = None) -> Path:
+    """mount_device(), tried again a few times when udisks times out or cannot find the device yet."""
+    for delay in MOUNT_RETRY_DELAYS + (None,):
+        try:
+            return mount_device(device, readonly=readonly)
+        except RuntimeError as e:
+            if delay is None or not any(t in str(e) for t in TRANSIENT_MOUNT_ERRORS):
+                raise
+            (log or logger).info(f"Mounting {device} failed ({e}); trying again in {delay} s")
+            time.sleep(delay)
+    raise AssertionError("unreachable")
 
 
 # ---------------------------------------------------------------------------
@@ -329,11 +348,24 @@ class Card:
                 if self.run.token in st.get("active", {}):
                     st["active"][self.run.token]["wrote"] = True
 
-    def _note_mount(self, seq: Optional[str], volume: Optional[str]) -> None:
+    def _note_mount(self, seq: Optional[str], volume: Optional[str], mount: Mount) -> None:
         self.mounted_seq = seq
         if not self.run.dry_run:
             with self._state() as st:
-                st["mounted"] = {"seq": seq, "volume": volume}
+                st["mounted"] = {"seq": seq, "volume": volume, "ro": mount.readonly, "id": mount.id}
+
+    def turned_readonly(self, mount: Mount) -> bool:
+        """
+        True when this mount is read-only now but was read-write when a job first saw it: the
+        kernel does that after filesystem errors. A mount that was read-only from the start
+        (this tool and udisks mount read-only on purpose) says nothing about damage.
+        """
+        if not mount.readonly:
+            return False
+        with self._state() as st:
+            known = st.get("mounted") or {}
+        return known.get("ro") is False and known.get("seq") == self.mounted_seq and (
+            not known.get("id") or not mount.id or known["id"] == mount.id)
 
     # -- mounts ----------------------------------------------------------
 
@@ -350,10 +382,17 @@ class Card:
         volume = mounted_volume_id(mount.target)
         with self._state() as st:
             known = st.get("mounted") or {}
-        if known.get("seq") and volume and known.get("volume") == volume:
+        now = media_sequence(self.device)
+        if known.get("id") and mount.id:
+            # The mount ID says for sure whether this is the mount a job saw before.
+            same = known["id"] == mount.id
+        else:
+            same = bool(known.get("seq") and not _different(volume, known.get("volume"))
+                        and ((volume and known.get("volume") == volume) or known["seq"] == now))
+        if same:
             self.mounted_seq = known["seq"]       # left over from an earlier job
         else:
-            self._note_mount(media_sequence(self.device), volume)
+            self._note_mount(now, volume, mount)
 
     def swapped(self, mount: Mount) -> Optional[str]:
         """Why this mount does not belong to the card now in the reader (None = no sign of that)."""
@@ -364,9 +403,15 @@ class Card:
             changed = _different(mounted_volume_id(mount.target), device_info(self.device).get('uuid'))
         if not changed:
             return None
-        return (f"the card in {self.device} was taken out or exchanged while {mount.target} was mounted, so "
-                f"what is mounted does not match what is in the reader. Nothing more is written. Take the card "
-                f"out, run 'udisksctl unmount -b {self.device}' with the reader empty, then insert it again")
+        # A reader that resets also gets a new diskseq with the same card still in. The two
+        # cases cannot be told apart reliably (udev's volume ID can be stale), so both are
+        # treated as a swap: unmounting a writable mount then could write the cached
+        # directory of one card onto another.
+        return (f"the reader {self.device} reported a new medium while {mount.target} was mounted (the card "
+                f"was taken out or exchanged, or the reader reset). Nothing more is written to it, and it was "
+                f"not unmounted because that could write old data onto whatever card is in the reader now. "
+                f"Take the card out, run 'udisksctl unmount -b {self.device}' with the reader empty, check "
+                f"the card on a computer, then insert it again")
 
     def unmount(self) -> Optional[str]:
         """
@@ -440,8 +485,10 @@ class CardAccess:
             raise StaleCardError(swapped)
         actual = mounted_volume_id(mount.target)
         if _different(actual, card.expected_id):
-            raise StaleCardError(f"{card.device} holds card {actual}, but this run identified card "
-                                 f"{card.expected_id}; not touching it. Take it out and insert it again")
+            # expected_id comes from udev, which can lag behind; refusing is the safe side.
+            raise StaleCardError(f"the filesystem mounted from {card.device} has volume ID {actual}, but the "
+                                 f"card was listed as {card.expected_id}; not writing to it. Take it out "
+                                 f"and insert it again")
         return Path(mount.target)
 
     def inspect(self) -> Path:
@@ -449,7 +496,7 @@ class CardAccess:
         card = self.card
         mount = card.current_mount()
         if mount is None:
-            target = resolve_device_mount_point(card.device, readonly=True)
+            target = mount_with_retries(card.device, readonly=True, log=card.run.log)
             mount = card.current_mount() or Mount(str(target), str(card.device), True)
             self._mounted(mount)
         else:
@@ -470,10 +517,15 @@ class CardAccess:
             path = self._check(mount)
         else:
             if mount is not None:
+                card.adopt(mount)
+                if card.turned_readonly(mount):
+                    raise RuntimeError(
+                        f"{card.device} was mounted read-write and the kernel made it read-only, which it "
+                        f"does after filesystem errors: the card may be damaged, so it is not written to")
                 error = card.unmount()
                 if error:
                     raise RuntimeError(f"cannot remount {card.device} for writing: {error}")
-            target = mount_device(card.device, readonly=False)
+            target = mount_with_retries(card.device, readonly=False, log=card.run.log)
             mount = card.current_mount() or Mount(str(target), str(card.device), False)
             self._mounted(mount)
             if mount.readonly:
@@ -486,7 +538,7 @@ class CardAccess:
     def _mounted(self, mount: Mount) -> None:
         card = self.card
         card.own_mount = self._we_mounted = True
-        card._note_mount(media_sequence(card.device), mounted_volume_id(mount.target))
+        card._note_mount(media_sequence(card.device), mounted_volume_id(mount.target), mount)
         card.run.log.info(f"Mounted {card.device} {'read-only' if mount.readonly else 'read-write'} "
                           f"at {mount.target}")
 
@@ -791,7 +843,7 @@ def _conclude_card(card: Card):
                 return None
             if not worked and _is_repeat(last, bool(problems), now):
                 run.log.info(f"{device}: same card again and nothing new was done, no message")
-                last["last"] = now
+                memory[key] = {**last, "last": now}
                 return None
 
     event = build_card_removal_event(
