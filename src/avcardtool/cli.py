@@ -5149,6 +5149,33 @@ def config_migrate(ctx, legacy_config: Path, output_file: Optional[Path]):
 # Notifications
 # ============================================================================
 
+@cli.group('cards', hidden=True)
+def cards_group():
+    """Housekeeping for the unattended card jobs (used by the systemd units)."""
+
+
+@cards_group.command('release-abandoned')
+@click.pass_context
+def cards_release_abandoned(ctx):
+    """
+    Finish with cards whose last job was killed before it could clean up (SIGKILL, out of
+    memory): unmount them and send the card email. Cards a live job is using are left alone.
+    Run by the units' ExecStopPost; does nothing when every job finished normally.
+    """
+    from avcardtool.core.card_access import release_abandoned
+    cfg = ctx.obj['config']
+    if cfg.system.dry_run:
+        return
+    log = logging.getLogger("avcardtool.cards")
+    try:
+        count = release_abandoned(cfg.system.data_dir, log, notifier=lambda: _notification_manager(cfg))
+    except Exception:
+        log.exception("Releasing abandoned cards failed")
+        return
+    if count:
+        log.info(f"Finished with {count} card(s) left by a job that did not end normally")
+
+
 @cli.command('notify-test')
 @click.pass_context
 def notify_test(ctx):

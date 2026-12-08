@@ -6,7 +6,12 @@ After=dev-%i.device
 
 [Service]
 Type=oneshot
+# Started by the udev rule on insertion: the card email waits for the other insert job.
+Environment=AVCARDTOOL_TRIGGER=insert
 ExecStart=/usr/local/bin/avcardtool auto-process /dev/%i
+# A job killed outright (SIGKILL, out of memory) cannot unmount its card or send the
+# card email; this finishes for it. Leaves cards alone that another job is using.
+ExecStopPost=-/usr/local/bin/avcardtool cards release-abandoned
 StandardOutput=journal
 StandardError=journal
 User=AVCARDTOOL_USER
@@ -18,8 +23,9 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths=AVCARDTOOL_DATA_DIR AVCARDTOOL_CONFIG_DIR
 
-# Resource limits
-TimeoutStartSec=600
+# Resource limits. The job can wait up to an hour for the navdata job to finish writing
+# the card (card_access.LOCK_WAIT) before it copies the logs, then uploads them.
+TimeoutStartSec=90min
 CPUQuota=50%
 MemoryMax=512M
 

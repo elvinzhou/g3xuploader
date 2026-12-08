@@ -12,6 +12,9 @@ Type=oneshot
 # It also runs the avionics firmware step (Garmin version check, package
 # cache, qualifying cards) after the navdata work.
 ExecStart=/usr/local/bin/avcardtool navdata auto-update
+# A job killed outright (SIGKILL, out of memory) cannot unmount its card or send the
+# card email; this finishes for it. Leaves cards alone that another job is using.
+ExecStopPost=-/usr/local/bin/avcardtool cards release-abandoned
 StandardOutput=journal
 StandardError=journal
 User=AVCARDTOOL_USER

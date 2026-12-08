@@ -180,7 +180,8 @@ def mount_with_retries(device: Path, readonly: bool, log: Optional[logging.Logge
     """mount_device(), tried again a few times when udisks times out or cannot find the device yet."""
     for delay in MOUNT_RETRY_DELAYS + (None,):
         try:
-            return mount_device(device, readonly=readonly)
+            # udisks only: the jobs run as a service user, and mount's fallback needs root
+            return mount_device(device, readonly=readonly, fallback=False)
         except RuntimeError as e:
             if delay is None or not any(t in str(e) for t in TRANSIENT_MOUNT_ERRORS):
                 raise

@@ -442,7 +442,7 @@ def _systemd_commands():
     unit_dir = Path(__file__).parent.parent / "systemd"
     for unit in sorted(unit_dir.glob("*.service")):
         for line in unit.read_text().splitlines():
-            m = re.match(r"ExecStart=\S*/avcardtool\s+(.*)", line)
+            m = re.match(r"Exec\w*=-?\S*/avcardtool\s+(.*)", line)
             if m:
                 words = [w for w in m.group(1).split() if not w.startswith(("/", "-"))]
                 yield pytest.param(words, id=f"{unit.name}: {' '.join(words)}")

@@ -209,7 +209,8 @@ def resolve_device_mount_point(device_path: Path, readonly: bool = True) -> Path
     return mount_device(device_path, readonly=readonly)
 
 
-def mount_device(device_path: Path, mount_point: Optional[Path] = None, readonly: bool = True) -> Path:
+def mount_device(device_path: Path, mount_point: Optional[Path] = None, readonly: bool = True,
+                 fallback: bool = True) -> Path:
     """
     Mount a device, preferring udisksctl (no root required) over mount.
 
@@ -236,6 +237,9 @@ def mount_device(device_path: Path, mount_point: Optional[Path] = None, readonly
         if m:
             return Path(m.group(1))
         logger.warning(f"udisksctl mount succeeded but could not parse mount point from: {result.stdout.strip()!r}")
+        existing = get_mount_point(device_path)
+        if existing:
+            return Path(existing)
     udisks_error = (result.stderr or result.stdout).strip()
     if result.returncode != 0:
         logger.warning(
@@ -246,6 +250,9 @@ def mount_device(device_path: Path, mount_point: Optional[Path] = None, readonly
         existing = get_mount_point(device_path)
         if existing and (readonly or not _is_mounted_readonly(device_path)):
             return Path(existing)
+
+    if not fallback:
+        raise RuntimeError(f"Failed to mount {device_path}: udisksctl: {udisks_error or 'no output'}")
 
     # Fallback: direct mount (requires root / appropriate permissions)
     if mount_point is None:
