@@ -448,7 +448,7 @@ def _systemd_commands():
                 yield pytest.param(words, id=f"{unit.name}: {' '.join(words)}")
 
 
-@pytest.mark.parametrize("words", _systemd_commands())
+@pytest.mark.parametrize("words", list(_systemd_commands()))
 def test_systemd_exec_commands_are_registered(words):
     """A unit running `avcardtool navdata auto-update` fails silently if the
     command isn't registered (as happened when its decorator was dropped)."""
