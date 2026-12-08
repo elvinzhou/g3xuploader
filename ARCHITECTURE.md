@@ -359,7 +359,10 @@ device whose unlock lists nothing (G3X) installs exactly as before.
   again for the card's device (`_manifest_entries_from_cache`).
 - A TAW whose header `database_type` differs from the card's (GTN nav data is
   `jg600a-*`, header 0x01F2, on a 0x0402 card) is only installed if its unlock
-  brought licenses; otherwise the run reports an error (`_missing_licenses_message`).
+  brought licenses. Without licenses such a file is left out when the issue also lists a
+  TAW for the card's own family (G3X Touch 2612 lists `jg3xtva-*` and `jg3xa-*`, header
+  0x02EA); if nothing for the card is left the run reports an error
+  (`_drop_foreign_taws`, `_missing_licenses_message`).
 
 ### Where TAW regions go
 

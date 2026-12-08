@@ -85,3 +85,31 @@ def test_unmount_with_duplicated_source_output():
     ):
         unmount_device(Path("/media/pilot/CARD"))
     assert ["udisksctl", "unmount", "--block-device", "/dev/sde1"] in calls
+
+
+from avcardtool.core.utils import mount_device  # noqa: E402
+
+
+def _mount_run(findmnt_target=""):
+    def run(cmd, **kw):
+        if cmd[0] == "udisksctl":
+            return SimpleNamespace(returncode=1, stdout="", stderr="Not authorized")
+        if cmd[0] == "findmnt":
+            out = findmnt_target if "TARGET" in cmd else "rw,relatime\n"
+            return SimpleNamespace(returncode=0 if out else 1, stdout=out, stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="mount: only root")
+    return run
+
+
+def test_mount_point_that_cannot_be_created_is_a_mount_error_not_a_crash(tmp_path):
+    """Dec 4: mkdir /media/sde1 raised PermissionError out of the service."""
+    with mock.patch("subprocess.run", side_effect=_mount_run()), \
+            mock.patch.object(Path, "mkdir", side_effect=PermissionError(13, "Permission denied")):
+        with pytest.raises(RuntimeError) as exc:
+            mount_device(Path("/dev/sde1"), readonly=False)
+    assert "Not authorized" in str(exc.value) and "Permission denied" in str(exc.value)
+
+
+def test_card_mounted_meanwhile_by_another_job_is_used():
+    with mock.patch("subprocess.run", side_effect=_mount_run("/media/pilot/CARD\n")):
+        assert mount_device(Path("/dev/sde1"), readonly=False) == Path("/media/pilot/CARD")

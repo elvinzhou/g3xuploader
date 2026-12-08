@@ -306,3 +306,29 @@ def test_files_matching_the_card_and_non_taw_files_are_fine():
     files = [_taw_file("tgtn-amrn-20T1.taw"), _taw_file("SECT_N36W078.jnx")]
     assert _taw_header_mismatches(api, files, GTN) == []
     assert _taw_header_mismatches(api, files, None) == []   # card type unknown: no opinion
+
+
+from avcardtool.cli import _drop_foreign_taws  # noqa: E402
+
+G3XT, G3X_OTHER = 0x06BF, 0x02EA
+
+
+def test_foreign_taw_is_dropped_when_the_cards_own_taw_is_listed():
+    """2612: Garmin lists jg3xtva (G3X Touch) and jg3xa (0x02EA) for a G3X Touch."""
+    own, foreign, jnx = (_taw_file("jg3xtva-us-2612.taw"), _taw_file("jg3xa-us-2612.taw"),
+                         _taw_file("SECT_N36W078.jnx"))
+    files, dropped = _drop_foreign_taws([own, foreign, jnx], [(foreign, G3X_OTHER)], [])
+    assert files == [own, jnx] and dropped == [(foreign, G3X_OTHER)]
+
+
+def test_only_foreign_taws_and_no_licenses_installs_nothing():
+    """A GTN's jg600a without .sff licenses stays an error."""
+    nav = _taw_file("jg600a-us-2611.taw")
+    files, dropped = _drop_foreign_taws([nav], [(nav, G600)], [])
+    assert files == [] and dropped == [(nav, G600)]
+
+
+def test_licenses_keep_every_file():
+    nav = _taw_file("jg600a-us-2611.taw")
+    assert _drop_foreign_taws([nav], [(nav, G600)], [{"x": 1}]) == ([nav], [])
+    assert _drop_foreign_taws([nav], [], []) == ([nav], [])
