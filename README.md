@@ -422,11 +422,22 @@ When an SD card is inserted:
 4. **Navdata updates** are automatically checked and installed, then the **avionics firmware** step
    runs for the card (see [Firmware Updates](#firmware-updates)).
 5. **Notifications** (if enabled) email you the results.
+6. **The card is unmounted** as soon as no job needs it any more, and one email per insert says
+   either **"Safe to remove"** (it is unmounted) or **"Do NOT remove yet"** (it could not be unmounted,
+   with the reason and what to do). "Safe to remove" only means the card can be pulled without damaging
+   it; it says nothing about whether the databases on it are fit to fly with.
+
+Cards are mounted only while a job reads or writes them: read-only to look, read-write only to
+write (never during downloads or uploads), and unmounted afterwards. A card that is in use by another
+avcardtool job is waited for, never pulled from under it. Nothing is written to a card that is not
+the one that was identified (the reader reported a new medium, or the volume ID changed), and a card
+the kernel made read-only after filesystem errors is not remounted for writing.
 
 Cards left in the reader stay current: `avcardtool-navdata-check.timer`
-re-runs the navdata check and the firmware step daily at ~03:00 across all mounted cards
-(`Persistent=true` catches up after a power-off), so a new cycle published
-overnight is installed before a morning flight.
+re-runs the navdata check and the firmware step daily at ~03:00 across all inserted cards, mounted
+or not (`Persistent=true` catches up after a power-off), so a new cycle published
+overnight is installed before a morning flight. The daily run emails about a card only if it wrote
+to it or could not unmount it.
 
 View logs:
 ```bash

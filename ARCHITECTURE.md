@@ -80,12 +80,13 @@ bump to `main` triggers the release CI, which builds a wheel and a `.deb`.
    restore pre-step runs before navdata, the firmware post-step after it.
 6. **Notifications** (if enabled): a summary email is sent with the final
    times/stats and any databases or firmware installed.
-7. Card is ready.
+7. **Card access** (`core/card_access.py`, below): each job unmounts the card when it is done with it;
+   the last job to finish sends one "safe to remove" / "do NOT remove yet" email.
 
 ### Daily Re-Check (Cards Left Inserted)
 
 `avcardtool-navdata-check.timer` runs `avcardtool navdata auto-update`
-(no device argument — scans every mounted FAT32 card) daily at ~03:00
+(no device argument — scans every inserted FAT32 card, mounted or not) daily at ~03:00
 with `Persistent=true` and a randomized delay. Because auto-update is
 idempotent, quiet days cost one aircraft API call; when a new cycle is
 published, the card in the reader is updated overnight and a
@@ -93,6 +94,47 @@ published, the card in the reader is updated overnight and a
 expired Garmin login, which would otherwise stop updates silently —
 produce ERROR notifications (auth alerts rate-limited to one per 24h). The firmware step runs at the
 end of the same run.
+
+### Card Access, Unmounting and the "Safe to Remove" Email
+
+`core/card_access.py` is the only way the unattended jobs (`auto-process`, `navdata auto-update`
+and its firmware steps) touch a card. Interactive commands (`navdata install`, `firmware install`)
+only take the card lock.
+
+- **One run, many cards.** A job opens a `CardRun` (a context manager) and registers each card with
+  `run.card(device, volume_id)`. `card.access()` takes the card's exclusive lock
+  (`<data_dir>/cards/<dev>.lock`, `flock`, so a killed process loses it) and gives `inspect()` (a
+  read-only mount) or `writable()` (a fresh read-write mount). Leaving the `with` block unmounts
+  the card. Downloads and uploads happen between two accesses, with the card unmounted. `free_first()`
+  orders cards so that one busy card does not hold up the others; a failure on one card is reported
+  and the run goes on.
+- **Unmounting.** `udisksctl unmount` (then `umount`), retried while busy (1, 2, 4, 8 s), never lazy
+  or forced. Only mounts below `/media` or `/run/media` are touched: a disk mounted elsewhere is the
+  user's. A card that stays busy is reported. `CardRun` exits on any ending: normal end, exception,
+  `sys.exit`, and SIGTERM (turned into `KeyboardInterrupt`).
+- **Is it still the same card?** Each card is pinned to the kernel's `diskseq` for the device (a new
+  medium or a reader reset gets a new one), its FAT volume ID (ioctl) and the kernel mount ID. Before a
+  write, all must still match; otherwise nothing is written. A read-write mount whose medium changed
+  is *not* unmounted: flushing it could write the old card's cached data onto whatever is in the reader
+  now. The email explains how to check and unmount it by hand. A read-only mount is simply unmounted.
+- **Damaged cards.** If the kernel made a read-write mount read-only (filesystem errors), the card is
+  not remounted read-write; it is reported as possibly damaged. A card that mounts only read-only is
+  reported as write-protected or damaged. Mounting is retried only for transient udisks errors
+  (timeouts, device not known yet), never with `mount(8)` as a fallback.
+- **One email per insert.** Each job also holds a shared lock on `<dev>.jobs` and files a report in
+  `<dev>.json`. When a job finishes, it unmounts, files its report, and tries to take that lock
+  exclusively. Only the last job gets it. That job unmounts again if needed, merges every report
+  (including "stopped unexpectedly" for a job that crashed or was killed), and sends
+  `card_safe_to_remove` or, if the card could not be unmounted, `card_do_not_remove`. Mail is sent
+  only after the unmount, and a mail failure is logged, never raised. An insert job that finishes
+  first waits up to 30 s (`PARTNER_WAIT`) for the other udev job to start, so the email is not sent in
+  between. Scheduled runs mail only if they wrote or could not unmount. A repeat of the same news for
+  the same card within 10 minutes of the last one (`REPEAT_QUIET`, at most an hour of such repeats)
+  is not sent: a flaky reader that resets every few minutes does not flood the inbox, but a re-insert
+  after a quiet spell, or any new problem, is announced.
+- **Killed jobs.** Every unit has `ExecStopPost=-avcardtool cards release-abandoned`, which unmounts
+  cards whose jobs are all gone and sends the email they could not.
+- **Dry run** changes nothing: it only undoes a read-only mount it made itself and records no state.
 
 ### Manual Navdata Update
 
@@ -495,8 +537,8 @@ never taken. Per card volume serial, `state.json` holds:
 5. `confirm` (software installed) or `cancel` (not installing; the version is added to `declined`) moves
    `pending` to `restore`. The pre-step of `navdata auto-update` (`auto.run_restore_pass`) then removes the
    loader files, copies the identity files back with GADM's file attributes and clears `restore`, all
-   before navdata runs. It never erases a card that has database files. A card the pre-step had to mount
-   stays mounted for navdata and is unmounted afterwards. The post-step starts no new cycle for a card
+   before navdata runs. It never erases a card that has database files. Like every step, it mounts the
+   card only while it works on it (see "Card Access"). The post-step starts no new cycle for a card
    restored in the same run.
 
 `confirm_server.py` is a stdlib `http.server` for the link. `GET /firmware/confirm/<token>` shows the
