@@ -239,8 +239,10 @@ class ProcessedFilesDatabase:
         for record in processed.values():
             for service, result in record.get('uploads', {}).items():
                 if service not in upload_counts:
-                    upload_counts[service] = {'success': 0, 'failed': 0}
-                if result.get('success', False):
+                    upload_counts[service] = {'success': 0, 'skipped': 0, 'failed': 0}
+                if result.get('success', False) and result.get('skipped'):
+                    upload_counts[service]['skipped'] += 1
+                elif result.get('success', False):
                     upload_counts[service]['success'] += 1
                 else:
                     upload_counts[service]['failed'] += 1

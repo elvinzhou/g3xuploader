@@ -733,7 +733,8 @@ def _process_flight_logs(ctx, path: Path, service: tuple, skip_uploads: bool, fo
         'already_processed': 0,
         'flights': 0,
         'non_flights': 0,
-        'upload_success': 0,
+        'upload_success': 0,   # sent to the service
+        'upload_skipped': 0,   # not sent: the service already has the flight
         'upload_failed': 0,
         'retried': 0,
     }
@@ -952,8 +953,14 @@ def _process_flight_logs(ctx, path: Path, service: tuple, skip_uploads: bool, fo
             }
             if not result.success and result.retry:
                 upload_results[service_name]['retry'] = True
+            skipped = result.success and bool((result.metadata or {}).get('duplicate'))
+            if skipped:
+                upload_results[service_name]['skipped'] = True
 
-            if result.success:
+            if skipped:
+                click.echo(f"    ⊙ {service_name}: {result.message}")
+                stats['upload_skipped'] += 1
+            elif result.success:
                 click.echo(f"    ✓ {service_name}")
                 stats['upload_success'] += 1
             else:
@@ -1096,6 +1103,7 @@ def _process_flight_logs(ctx, path: Path, service: tuple, skip_uploads: bool, fo
     click.echo(f"Non-flights: {stats['non_flights']}")
     if not skip_uploads and upload_services:
         click.echo(f"Uploads successful: {stats['upload_success']}")
+        click.echo(f"Uploads skipped (already there): {stats['upload_skipped']}")
         click.echo(f"Uploads failed: {stats['upload_failed']}")
     click.echo(f"{'='*60}\n")
 

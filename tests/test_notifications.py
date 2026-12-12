@@ -364,6 +364,18 @@ class TestEventBuilders:
         assert "1 non-flight" in event.body
         assert "4 succeeded, 0 failed" in event.body
 
+    def test_flights_processed_reports_skips_separately(self):
+        stats = {"total": 1, "already_processed": 0, "flights": 1, "non_flights": 0,
+                 "upload_success": 0, "upload_skipped": 1, "upload_failed": 0}
+        flights = [ev.flight_entry_from_summary(
+            "log_a.csv", CANNED_SUMMARY,
+            {"flysto": {"success": True, "skipped": True, "message": "Skipped"}},
+        )]
+        event = ev.build_flights_processed_event(stats, flights)
+        assert event.severity == Severity.INFO
+        assert "flysto ⊙ (already there)" in event.body
+        assert "0 succeeded, 1 skipped (already there), 0 failed" in event.body
+
     def test_flights_processed_upload_failure_is_warning(self):
         stats = {"total": 1, "already_processed": 0, "flights": 1,
                  "non_flights": 0, "upload_success": 0, "upload_failed": 1}

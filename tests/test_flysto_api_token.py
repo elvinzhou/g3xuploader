@@ -112,12 +112,29 @@ def test_falls_back_to_display_date(tmp_path):
     assert str(day) == "2026-10-12"
 
 
-def test_empty_account_and_query_failure_upload(tmp_path):
-    for resp in (_logs(), _resp(500)):
+def test_empty_account_uploads(tmp_path):
+    u = _uploader(tmp_path, api_token='tok')
+    with patch(GET, return_value=_logs()), patch(POST, return_value=_resp(200)) as post:
+        assert u.upload_flight(_flight_on(tmp_path, datetime(2026, 10, 12, 9, 0))).success
+    post.assert_called_once()
+
+
+def test_query_failure_holds_upload_for_retry(tmp_path):
+    import requests
+    offline = requests.exceptions.ConnectionError("Failed to resolve 'www.flysto.net'")
+    for get, network in (({'return_value': _resp(500)}, False), ({'side_effect': offline}, True)):
         u = _uploader(tmp_path, api_token='tok')
-        with patch(GET, return_value=resp), patch(POST, return_value=_resp(200)) as post:
-            assert u.upload_flight(_flight_on(tmp_path, datetime(2026, 10, 12, 9, 0))).success
-        post.assert_called_once()
+        with patch(GET, **get), patch(POST) as post:
+            result = u.upload_flight(_flight_on(tmp_path, datetime(2026, 10, 12, 9, 0)))
+        assert not result.success and result.retry
+        assert "could not check FlySto" in result.message
+        assert result.message.startswith("Network unavailable") == network
+        post.assert_not_called()
+
+    # Once FlySto answers, the same uploader goes ahead
+    with patch(GET, return_value=_logs(_log())), patch(POST, return_value=_resp(200)) as post:
+        assert u.upload_flight(_flight_on(tmp_path, datetime(2026, 10, 13, 9, 0))).success
+    post.assert_called_once()
 
 
 def test_query_made_once_and_can_be_disabled(tmp_path):

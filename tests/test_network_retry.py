@@ -163,6 +163,53 @@ def test_upload_failed_for_lack_of_network_is_retried_next_time(setup):
     assert "Already processed (skipped)" in result.output
 
 
+def test_flysto_skip_is_recorded_separately(setup):
+    card, cfg_path, db, file_hash = setup
+    cfg = json.loads(cfg_path.read_text())
+    cfg["flight_data"]["uploaders"]["flysto"]["check_duplicates"] = True
+    cfg_path.write_text(json.dumps(cfg))
+
+    logs = mock.Mock(status_code=200)
+    logs.json.return_value = {"logs": [{"id": "x", "url": "u", "takeoffs": [{"time": "2099-01-01T10:00:00Z"}]}]}
+    with mock.patch("socket.getaddrinfo", return_value=[None]), \
+            mock.patch("requests.get", return_value=logs), \
+            mock.patch("requests.post", side_effect=AssertionError("uploaded a duplicate")):
+        result = _run(card, cfg_path)
+    assert result.exit_code == 0, result.output
+    assert "⊙ flysto: Skipped" in result.output
+    assert "Uploads successful: 0" in result.output
+    assert "Uploads skipped (already there): 1" in result.output
+    record = db().get_record(file_hash)["uploads"]["flysto"]
+    assert record["success"] and record["skipped"]
+
+
+def test_flysto_check_offline_holds_upload_until_next_read(setup):
+    card, cfg_path, db, file_hash = setup
+    cfg = json.loads(cfg_path.read_text())
+    cfg["flight_data"]["uploaders"]["flysto"]["check_duplicates"] = True
+    cfg_path.write_text(json.dumps(cfg))
+
+    offline = requests.exceptions.ConnectionError("Failed to resolve 'www.flysto.net'")
+    with OFFLINE[0], mock.patch("requests.get", side_effect=offline), \
+            mock.patch("requests.post", side_effect=AssertionError("uploaded without checking")):
+        result = _run(card, cfg_path)
+    assert result.exit_code == 0, result.output
+    assert "could not check FlySto" in result.output
+    assert db().get_record(file_hash)["uploads"]["flysto"]["retry"] is True
+
+    # Next read, online: FlySto already has it, so it is skipped, not sent
+    logs = mock.Mock(status_code=200)
+    logs.json.return_value = {"logs": [{"id": "x", "url": "u", "takeoffs": [{"time": "2099-01-01T10:00:00Z"}]}]}
+    with mock.patch("socket.getaddrinfo", return_value=[None]), \
+            mock.patch("requests.get", return_value=logs), \
+            mock.patch("requests.post", side_effect=AssertionError("uploaded a duplicate")):
+        result = _run(card, cfg_path)
+    assert result.exit_code == 0, result.output
+    assert "Retrying upload(s)" in result.output
+    record = db().get_record(file_hash)["uploads"]["flysto"]
+    assert record["skipped"] and "retry" not in record
+
+
 def test_upload_refused_by_service_is_not_retried(setup):
     card, cfg_path, db, file_hash = setup
 
