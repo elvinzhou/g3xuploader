@@ -85,6 +85,8 @@ You are asked whether to enable each service. Only enabled services will receive
 - **Savvy Aviation** — No credentials required. Files are staged locally at `<data_dir>/savvy_staging/` for manual upload via their website.
 - **Carryd** — API key (format: `eal_...`, obtained from the Carryd dashboard under **Settings → API Keys**) and an optional comma-separated list of engine logbook UUIDs (found under **Logbook → Settings**). Omit logbook UUIDs to update total airframe time only.
 
+**No network yet:** a card inserted while the Pi boots is read straight away, often before Wi-Fi or DNS is up. Before uploading, auto-process waits up to `system.network_wait_seconds` (default 300) for the enabled services' host names to resolve. An upload that still fails because the service can't be reached (DNS, connection refused, timeout) is recorded as needing a retry and sent again, to that service only, the next time the card is read. Uploads the service rejects (an HTTP error) are not retried.
+
 **First-run behavior** (only shown if flight processing is enabled):
 
 AVCardTool tracks every processed file by hash. New users typically have months of existing flight history on their SD card. Since services like FlySto do not deduplicate, uploading everything at once would flood your account with old flights.

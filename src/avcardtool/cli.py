@@ -725,7 +725,8 @@ def _process_flight_logs(ctx, path: Path, service: tuple, skip_uploads: bool, fo
     # Process each file — detect flights and collect pending uploads.
     # Uploads are deferred until after the loop so the non-flight override
     # can be applied to the most recently dated flight before any data is sent.
-    pending_uploads: list = []  # [(file_hash, log_file, flight_data, analysis, fingerprint)]
+    # [(file_hash, log_file, flight_data, analysis, fingerprint, services or None for all)]
+    pending_uploads: list = []
 
     stats = {
         'total': len(log_files),
@@ -733,8 +734,12 @@ def _process_flight_logs(ctx, path: Path, service: tuple, skip_uploads: bool, fo
         'flights': 0,
         'non_flights': 0,
         'upload_success': 0,
-        'upload_failed': 0
+        'upload_failed': 0,
+        'retried': 0,
     }
+    # Services whose upload failed for lack of network on an earlier run are
+    # tried again for files that are otherwise already processed.
+    retry_enabled = not skip_uploads and not force
 
     # Collected for the end-of-run notification (see NOTIFICATIONS_DESIGN.md)
     from avcardtool.notifications.events import flight_entry_from_summary
@@ -747,10 +752,15 @@ def _process_flight_logs(ctx, path: Path, service: tuple, skip_uploads: bool, fo
 
         # Check if already processed
         file_hash = hash_file(log_file)
+        retry_services = None  # None: a new file, send to every service
         if not force and processed_db.is_processed(file_hash):
-            click.echo(f"  ⊙ Already processed (skipped)")
-            stats['already_processed'] += 1
-            continue
+            retry_services = [s for s in processed_db.services_to_retry(file_hash)
+                              if s in upload_services and s != 'carryd'] if retry_enabled else []
+            if not retry_services:
+                click.echo(f"  ⊙ Already processed (skipped)")
+                stats['already_processed'] += 1
+                continue
+            click.echo(f"  ↻ Retrying upload(s) that failed for lack of network: {', '.join(retry_services)}")
 
         # Find processor
         processor = None
@@ -781,8 +791,13 @@ def _process_flight_logs(ctx, path: Path, service: tuple, skip_uploads: bool, fo
                 )
                 continue
 
-            # Check for duplicate flight from another display unit on the same aircraft
             fingerprint = flight_data.flight_fingerprint()
+            if retry_services:
+                stats['retried'] += 1
+                pending_uploads.append((file_hash, log_file, flight_data, analysis, fingerprint, retry_services))
+                continue
+
+            # Check for duplicate flight from another display unit on the same aircraft
             if not force and fingerprint and processed_db.is_duplicate_flight(fingerprint):
                 click.echo(f"  ⊙ Duplicate flight from another display unit (skipped uploads)")
                 stats['already_processed'] += 1
@@ -817,7 +832,7 @@ def _process_flight_logs(ctx, path: Path, service: tuple, skip_uploads: bool, fo
                 }))
                 continue
 
-            pending_uploads.append((file_hash, log_file, flight_data, analysis, fingerprint))
+            pending_uploads.append((file_hash, log_file, flight_data, analysis, fingerprint, None))
 
         except Exception as e:
             logger.exception(f"Error processing {log_file}")
@@ -830,7 +845,7 @@ def _process_flight_logs(ctx, path: Path, service: tuple, skip_uploads: bool, fo
     # flight — because the non-flight file immediately follows it.  The
     # condition is: override file timestamp > flight file timestamp.
     pending_with_summaries: list = []
-    for idx, (fh, lf, fd, an, fp) in enumerate(pending_uploads):
+    for idx, (fh, lf, fd, an, fp, svcs) in enumerate(pending_uploads):
         summary = FlightDataAnalyzer(cfg.flight_data).analyze_summary(fd)
         is_most_recent = (idx == len(pending_uploads) - 1)
 
@@ -879,7 +894,7 @@ def _process_flight_logs(ctx, path: Path, service: tuple, skip_uploads: bool, fo
                         f"(authoritative value from {override_meta['file']})"
                     )
 
-        pending_with_summaries.append((fh, lf, fd, an, fp, summary))
+        pending_with_summaries.append((fh, lf, fd, an, fp, summary, svcs))
 
     # Carryd is submitted once with the most recent flight's summary (after the
     # non-flight override has been applied) rather than once per flight.
@@ -887,23 +902,47 @@ def _process_flight_logs(ctx, path: Path, service: tuple, skip_uploads: bool, fo
     per_flight_services = [s for s in upload_services if s != 'carryd']
     do_carryd = 'carryd' in upload_services and not skip_uploads
 
-    # Upload all pending flights (excluding Carryd — handled after the loop)
-    for file_hash, log_file, flight_data, analysis, fingerprint, analysis_summary in pending_with_summaries:
-        upload_results = {}
-        for service_name in per_flight_services:
-            if service_name not in UPLOADERS:
-                continue
+    def _make_uploader(service_name: str):
+        uploader_cfg = cfg.flight_data.uploaders.get(service_name)
+        if service_name not in UPLOADERS or uploader_cfg is None:
+            return None
+        uploader_config = dict(uploader_cfg.config)
+        uploader_config['enabled'] = uploader_cfg.enabled
+        uploader_config['data_dir'] = cfg.system.data_dir
+        uploader_config['debug'] = cfg.system.debug
+        uploader_config['dry_run'] = dry_run
+        return UPLOADERS[service_name](uploader_config)
 
-            uploader_cfg = cfg.flight_data.uploaders.get(service_name)
-            if uploader_cfg is None:
+    # A card read at boot can be processed before Wi-Fi/DNS is up: wait for the
+    # services' hosts to resolve before uploading anything. If they still don't,
+    # the uploads fail as network errors and are retried on the next read.
+    if pending_with_summaries and not dry_run and not skip_uploads:
+        from avcardtool.core.network import hosts_resolve, wait_for_hosts
+        hosts = set()
+        for service_name in upload_services:
+            uploader = _make_uploader(service_name)
+            if uploader is not None and uploader.enabled:
+                hosts.update(uploader.network_hosts())
+        if hosts and not hosts_resolve(hosts):
+            wait = cfg.system.network_wait_seconds
+            click.echo(f"\nWaiting up to {wait}s for the network ({', '.join(sorted(hosts))})...")
+            if wait_for_hosts(hosts, wait):
+                click.echo("  Network is up")
+            else:
+                click.echo("  Network still unavailable; failed uploads will be retried next time")
+
+    # Upload all pending flights (excluding Carryd — handled after the loop).
+    # One uploader per service for the whole batch (FlySto caches its latest-log query).
+    uploaders: dict = {}
+    for (file_hash, log_file, flight_data, analysis, fingerprint, analysis_summary,
+         only_services) in pending_with_summaries:
+        upload_results = {}
+        for service_name in (only_services if only_services is not None else per_flight_services):
+            if service_name not in uploaders:
+                uploaders[service_name] = _make_uploader(service_name)
+            uploader = uploaders[service_name]
+            if uploader is None:
                 continue
-            uploader_config = dict(uploader_cfg.config)
-            uploader_config['enabled'] = uploader_cfg.enabled
-            uploader_config['data_dir'] = cfg.system.data_dir
-            uploader_config['debug'] = cfg.system.debug
-            uploader_config['dry_run'] = dry_run
-            UploaderClass = UPLOADERS[service_name]
-            uploader = UploaderClass(uploader_config)
 
             result = uploader.upload_flight(flight_data, analysis_summary)
             upload_results[service_name] = {
@@ -911,6 +950,8 @@ def _process_flight_logs(ctx, path: Path, service: tuple, skip_uploads: bool, fo
                 'message': result.message,
                 'url': result.url
             }
+            if not result.success and result.retry:
+                upload_results[service_name]['retry'] = True
 
             if result.success:
                 click.echo(f"    ✓ {service_name}")
@@ -944,7 +985,7 @@ def _process_flight_logs(ctx, path: Path, service: tuple, skip_uploads: bool, fo
             return oooi.get('off_time') or oooi.get('out_time') or summary.get('date') or ''
 
         best = max(pending_with_summaries, key=lambda t: _avionics_ts(t[5]))
-        _, _, fd_best, _, _, summary_best = best
+        fd_best, summary_best = best[2], best[5]
         candidate_ts = _avionics_ts(summary_best)
 
         carryd_state_path = Path(cfg.system.data_dir) / 'carryd_state.json'
@@ -1063,7 +1104,7 @@ def _process_flight_logs(ctx, path: Path, service: tuple, skip_uploads: bool, fo
     result = {**stats, "errors": len(parse_errors),
               "aircraft": next((f.get("aircraft") for f in notified_flights
                                 if isinstance(f, dict) and f.get("aircraft")), None)}
-    if stats['flights'] or stats['non_flights'] or parse_errors:
+    if stats['flights'] or stats['non_flights'] or stats['retried'] or parse_errors:
         manager = _notification_manager(cfg)
         if manager:
             from avcardtool.notifications.events import build_flights_processed_event

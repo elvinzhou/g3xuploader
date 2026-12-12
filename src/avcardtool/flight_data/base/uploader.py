@@ -29,6 +29,38 @@ class UploadResult:
         if self.metadata is None:
             self.metadata = {}
 
+    @property
+    def retry(self) -> bool:
+        """True if the upload failed only because the service could not be reached."""
+        return bool(self.metadata.get('retry'))
+
+
+def is_network_error(exc: BaseException) -> bool:
+    """
+    True if ``exc`` means the service could not be reached (no DNS, no route,
+    connection refused or timed out), as opposed to the service refusing the
+    upload. Such uploads are retried the next time the logs are read.
+    """
+    try:
+        import requests
+        if isinstance(exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+            return True
+    except ImportError:  # pragma: no cover
+        pass
+    import socket
+    return isinstance(exc, (socket.gaierror, socket.timeout, ConnectionError, TimeoutError))
+
+
+def network_failure(service: str, exc: BaseException) -> "UploadResult":
+    """The result for an upload that raised ``exc``; marked for retry when it is a network error."""
+    retry = is_network_error(exc)
+    return UploadResult(
+        success=False,
+        service=service,
+        message=("Network unavailable (will retry): " if retry else "Upload error: ") + str(exc),
+        metadata={'retry': True} if retry else {},
+    )
+
 
 class FlightDataUploader(ABC):
     """
@@ -49,6 +81,10 @@ class FlightDataUploader(ABC):
                 # Upload to CloudAhoy
                 ...
     """
+
+    # Hostnames the uploader talks to; auto-process waits for these to resolve
+    # before uploading (a card read at boot can run before the network is up).
+    HOSTS: tuple = ()
 
     def __init__(self, config: Dict[str, Any]):
         """
@@ -100,6 +136,10 @@ class FlightDataUploader(ABC):
             UploadError: If upload fails
         """
         pass
+
+    def network_hosts(self) -> tuple:
+        """Hostnames this uploader needs to reach (empty for local-only uploaders)."""
+        return tuple(self.HOSTS)
 
     def is_enabled(self) -> bool:
         """Check if uploader is enabled in configuration."""

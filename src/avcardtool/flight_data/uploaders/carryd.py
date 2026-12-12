@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Optional
 
 from avcardtool.flight_data.base import FlightData, FlightDataUploader, UploadResult
+from avcardtool.flight_data.base.uploader import network_failure
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +107,11 @@ class CarrydUploader(FlightDataUploader):
     #     except Exception as e:
     #         logger.warning(f"Carryd get_current_times failed: {e}")
     #     return None
+
+    def network_hosts(self) -> tuple:
+        from urllib.parse import urlparse
+        host = urlparse(self.base_url).hostname
+        return (host,) if host else ()
 
     def authenticate(self) -> bool:
         if not self.api_key:
@@ -270,10 +276,6 @@ class CarrydUploader(FlightDataUploader):
                 )
 
         except Exception as e:
-            error_msg = f"Upload error: {str(e)}"
-            logger.error(f"Carryd {error_msg}")
-            return UploadResult(
-                success=False,
-                service=self.SERVICE_NAME,
-                message=error_msg
-            )
+            result = network_failure(self.SERVICE_NAME, e)
+            logger.error(f"Carryd {result.message}")
+            return result

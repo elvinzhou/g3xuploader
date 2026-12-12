@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from avcardtool.flight_data.base import FlightData, FlightDataUploader, UploadResult
+from avcardtool.flight_data.base.uploader import network_failure
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,7 @@ class FlyStoUploader(FlightDataUploader):
     UPLOAD_URL = "https://www.flysto.net/public-api/log-upload"
     LOGS_URL = "https://www.flysto.net/public-api/logs"
     SERVICE_NAME = "FlySto"
+    HOSTS = ("www.flysto.net",)
 
     def __init__(self, config: dict):
         """
@@ -478,10 +480,6 @@ class FlyStoUploader(FlightDataUploader):
                 )
 
         except Exception as e:
-            error_msg = f"Upload error: {str(e)}"
-            logger.error(f"FlySto {error_msg}")
-            return UploadResult(
-                success=False,
-                service=self.SERVICE_NAME,
-                message=error_msg
-            )
+            result = network_failure(self.SERVICE_NAME, e)
+            logger.error(f"FlySto {result.message}")
+            return result

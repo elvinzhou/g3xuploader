@@ -157,6 +157,9 @@ class SystemConfig:
     auto_process_flights: bool = False
     auto_update_navdata: bool = False
     auto_self_update: bool = True
+    # auto-process waits up to this long for the upload services' host names
+    # to resolve before uploading (a card read at boot can beat the network).
+    network_wait_seconds: int = 300
     # Dry run: read everything, write nothing (no uploads, no dedup/state
     # writes, no card writes, notifications printed instead of sent).
     dry_run: bool = False
@@ -308,6 +311,7 @@ class Config:
             self.system.auto_process_flights = sys.get("auto_process_flights", self.system.auto_process_flights)
             self.system.auto_update_navdata = sys.get("auto_update_navdata", self.system.auto_update_navdata)
             self.system.auto_self_update = sys.get("auto_self_update", self.system.auto_self_update)
+            self.system.network_wait_seconds = sys.get("network_wait_seconds", self.system.network_wait_seconds)
             self.system.dry_run = sys.get("dry_run", self.system.dry_run)
             self.system.dry_run_send_notifications = sys.get(
                 "dry_run_send_notifications", self.system.dry_run_send_notifications
