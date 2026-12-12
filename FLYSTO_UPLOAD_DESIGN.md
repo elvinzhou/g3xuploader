@@ -37,8 +37,10 @@ reported as successful, so the file is marked processed. Disable with
    the max date over the newest page rather than trusting the first result. A
    very old backfill can't hide newer flights, but if more than 250 logs were
    uploaded after the newest flight, the true latest could be missed.
-5. **A query failure, or an empty account, means "upload"** (fail open): the
-   risk is a duplicate, never a lost flight.
+5. **A query failure holds the upload back** (fail closed): the flight is
+   recorded as needing a retry and sent the next time the card is read, after
+   the check runs again. This matters most at boot, when the card can be read
+   before the network is up. An empty account means "upload".
 6. **The API token also authorizes `POST /public-api/log-upload`.** The
    public-API doc we have only covers listing logs; this was assumed and should
    be confirmed with a real upload.

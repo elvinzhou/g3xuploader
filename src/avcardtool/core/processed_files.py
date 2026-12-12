@@ -111,6 +111,18 @@ class ProcessedFilesDatabase:
                     return True
         return False
 
+    def services_to_retry(self, file_hash: str) -> list:
+        """
+        Services whose upload of this file failed only because the network was
+        unavailable (recorded with ``retry``). They are tried again the next
+        time the file is read.
+        """
+        record = self.get_record(file_hash) or {}
+        if not record.get('is_flight'):
+            return []
+        return [name for name, result in (record.get('uploads') or {}).items()
+                if isinstance(result, dict) and not result.get('success') and result.get('retry')]
+
     def get_record(self, file_hash: str) -> Optional[Dict[str, Any]]:
         """
         Get the processing record for a file.
@@ -149,13 +161,19 @@ class ProcessedFilesDatabase:
         if 'processed' not in data:
             data['processed'] = {}
 
+        # Keep earlier results for services this run did not try (a retry
+        # only re-sends the services whose upload failed for lack of network).
+        previous = data['processed'].get(file_hash) or {}
+        uploads = dict(previous.get('uploads') or {}) if previous.get('is_flight') else {}
+        uploads.update(upload_results or {})
+
         record = {
             'filename': file_path.name,
             'file_path': str(file_path),
             'aircraft': aircraft_ident,
             'is_flight': is_flight,
             'processed_at': datetime.now().isoformat(),
-            'uploads': upload_results or {}
+            'uploads': uploads
         }
         if flight_fingerprint:
             record['flight_fingerprint'] = flight_fingerprint
@@ -221,8 +239,10 @@ class ProcessedFilesDatabase:
         for record in processed.values():
             for service, result in record.get('uploads', {}).items():
                 if service not in upload_counts:
-                    upload_counts[service] = {'success': 0, 'failed': 0}
-                if result.get('success', False):
+                    upload_counts[service] = {'success': 0, 'skipped': 0, 'failed': 0}
+                if result.get('success', False) and result.get('skipped'):
+                    upload_counts[service]['skipped'] += 1
+                elif result.get('success', False):
                     upload_counts[service]['success'] += 1
                 else:
                     upload_counts[service]['failed'] += 1

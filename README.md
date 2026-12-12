@@ -81,9 +81,11 @@ If enabled, avcardtool will parse G3X flight logs, calculate Hobbs and Tach time
 You are asked whether to enable each service. Only enabled services will receive uploads when your SD card is inserted.
 
 - **CloudAhoy** — API token (Bearer token from your CloudAhoy account)
-- **FlySto** — an API token, created at <https://www.flysto.net/account/api> (sent as a Bearer token). Before uploading, FlySto's logs API is queried for its most recent log, and only flights dated (UTC) after that day are uploaded — this assumes the SD card is loaded about once a day. Set `check_duplicates: false` under the flysto uploader to turn this off. Assumptions and trade-offs are logged in [FLYSTO_UPLOAD_DESIGN.md](FLYSTO_UPLOAD_DESIGN.md). Legacy OAuth settings (client ID/secret, `flysto-auth`) still work if no token is set.
+- **FlySto** — an API token, created at <https://www.flysto.net/account/api> (sent as a Bearer token). Before uploading, FlySto's logs API is queried for its most recent log, and only flights dated (UTC) after that day are uploaded — this assumes the SD card is loaded about once a day. If FlySto can't be asked (no network, an HTTP error), the flight is not uploaded but retried the next time the card is read. A flight skipped this way is reported as "skipped (already there)", separately from uploads. Set `check_duplicates: false` under the flysto uploader to turn this off. Assumptions and trade-offs are logged in [FLYSTO_UPLOAD_DESIGN.md](FLYSTO_UPLOAD_DESIGN.md). Legacy OAuth settings (client ID/secret, `flysto-auth`) still work if no token is set.
 - **Savvy Aviation** — No credentials required. Files are staged locally at `<data_dir>/savvy_staging/` for manual upload via their website.
 - **Carryd** — API key (format: `eal_...`, obtained from the Carryd dashboard under **Settings → API Keys**) and an optional comma-separated list of engine logbook UUIDs (found under **Logbook → Settings**). Omit logbook UUIDs to update total airframe time only.
+
+**No network yet:** a card inserted while the Pi boots is read straight away, often before Wi-Fi or DNS is up. Before uploading, auto-process waits up to `system.network_wait_seconds` (default 300) for the enabled services' host names to resolve. An upload that still fails because the service can't be reached (DNS, connection refused, timeout) is recorded as needing a retry and sent again, to that service only, the next time the card is read. Uploads the service rejects (an HTTP error) are not retried.
 
 **First-run behavior** (only shown if flight processing is enabled):
 

@@ -109,7 +109,9 @@ def build_flights_processed_event(
         if uploads:
             marks = []
             for service, result in uploads.items():
-                if result.get("success"):
+                if result.get("success") and result.get("skipped"):
+                    marks.append(f"{service} ⊙ (already there)")
+                elif result.get("success"):
                     marks.append(f"{service} ✓")
                 else:
                     reason = result.get("message") or "failed"
@@ -139,10 +141,10 @@ def build_flights_processed_event(
     if uploads_skipped:
         lines.append("Uploads: skipped")
     else:
-        lines.append(
-            f"Uploads: {stats.get('upload_success', 0)} succeeded, "
-            f"{stats.get('upload_failed', 0)} failed"
-        )
+        summary = f"Uploads: {stats.get('upload_success', 0)} succeeded, "
+        if stats.get("upload_skipped"):
+            summary += f"{stats['upload_skipped']} skipped (already there), "
+        lines.append(summary + f"{stats.get('upload_failed', 0)} failed")
 
     severity = Severity.INFO
     if stats.get("upload_failed") or errors:

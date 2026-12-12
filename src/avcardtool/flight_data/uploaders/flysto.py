@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from avcardtool.flight_data.base import FlightData, FlightDataUploader, UploadResult
+from avcardtool.flight_data.base.uploader import is_network_error, network_failure
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +39,8 @@ class FlyStoUploader(FlightDataUploader):
         check_duplicates: bool - Before uploading, ask FlySto for its most
             recent log and only upload flights dated (UTC) after that day.
             Assumes the card is loaded about once a day. Default True; needs
-            api_token. If the query fails the upload proceeds anyway.
+            api_token. If the query fails the upload is held back and
+            retried the next time the card is read.
         client_id, client_secret, redirect_uri, refresh_token:
             legacy OAuth2 settings, only used when api_token is empty
     """
@@ -47,6 +49,7 @@ class FlyStoUploader(FlightDataUploader):
     UPLOAD_URL = "https://www.flysto.net/public-api/log-upload"
     LOGS_URL = "https://www.flysto.net/public-api/logs"
     SERVICE_NAME = "FlySto"
+    HOSTS = ("www.flysto.net",)
 
     def __init__(self, config: dict):
         """
@@ -63,6 +66,9 @@ class FlyStoUploader(FlightDataUploader):
         self.api_token = (config.get('api_token') or '').strip()
         self.check_duplicates = bool(config.get('check_duplicates', True))
         self._latest_cache: Optional[Tuple[Optional[date], Optional[Dict[str, Any]]]] = None
+        # Why the last latest_uploaded() query failed (None if it didn't)
+        self._latest_error: Optional[str] = None
+        self._latest_error_is_network = False
 
         # Legacy OAuth tokens - from config or the token file
         self.access_token = config.get('access_token', '')
@@ -266,13 +272,16 @@ class FlyStoUploader(FlightDataUploader):
 
         Looks at the newest page of logs and takes the latest date among them,
         so it doesn't matter whether FlySto orders by flight date or upload
-        time. Returns (None, None) if FlySto has no logs or the query fails.
-        Cached for the lifetime of the uploader.
+        time. Returns (None, None) if FlySto has no logs or the query fails
+        (then ``_latest_error`` says why). A successful answer is cached for
+        the lifetime of the uploader; a failure is asked again next time.
         """
         if self._latest_cache is not None:
             return self._latest_cache
 
         result: Tuple[Optional[date], Optional[Dict[str, Any]]] = (None, None)
+        self._latest_error = None
+        self._latest_error_is_network = False
         try:
             response = requests.get(
                 self.LOGS_URL,
@@ -281,7 +290,8 @@ class FlyStoUploader(FlightDataUploader):
                 timeout=30,
             )
             if response.status_code != 200:
-                logger.warning(f"FlySto log query failed: HTTP {response.status_code}")
+                self._latest_error = f"HTTP {response.status_code}"
+                logger.warning(f"FlySto log query failed: {self._latest_error}")
                 return result  # not cached: try again next time
             best = None
             for log in response.json().get('logs', []):
@@ -291,6 +301,8 @@ class FlyStoUploader(FlightDataUploader):
             if best:
                 result = best
         except Exception as e:
+            self._latest_error = str(e)
+            self._latest_error_is_network = is_network_error(e)
             logger.warning(f"FlySto log query failed: {e}")
             return result
 
@@ -401,6 +413,16 @@ class FlyStoUploader(FlightDataUploader):
         # Only upload flights newer than FlySto's most recent log
         if self.api_token and self.check_duplicates:
             existing = self.already_uploaded(flight_data)
+            if not existing and self._latest_error and flight_data.data_points:
+                # Couldn't ask FlySto what it has: hold the upload back rather
+                # than risk a duplicate. It is retried the next time the card
+                # is read (the check runs again first).
+                prefix = "Network unavailable (will retry)" if self._latest_error_is_network \
+                    else "Not uploaded (will retry)"
+                message = f"{prefix}: could not check FlySto for flights it already has: {self._latest_error}"
+                logger.warning(f"FlySto {message}")
+                return UploadResult(success=False, service=self.SERVICE_NAME,
+                                    message=message, metadata={'retry': True})
             if existing:
                 latest_day, _ = self.latest_uploaded()
                 logger.info(
@@ -478,10 +500,6 @@ class FlyStoUploader(FlightDataUploader):
                 )
 
         except Exception as e:
-            error_msg = f"Upload error: {str(e)}"
-            logger.error(f"FlySto {error_msg}")
-            return UploadResult(
-                success=False,
-                service=self.SERVICE_NAME,
-                message=error_msg
-            )
+            result = network_failure(self.SERVICE_NAME, e)
+            logger.error(f"FlySto {result.message}")
+            return result
