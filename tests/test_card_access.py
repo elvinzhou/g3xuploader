@@ -565,6 +565,13 @@ def test_a_card_left_in_a_resetting_reader_is_announced_once(tmp_path, sysm, mon
     assert len(mail.card_mail()) == 3             # a real re-insert is announced
 
 
+def test_reader_counters_parse_as_hex_and_a_recreated_device_is_not_a_reset():
+    assert ca._reader_was_reset({"reader": "b-0:0:0:1", "timeouts": int("0x20", 0)}, ("b-0:0:0:1", 0x21))
+    # the block device was recreated: its count starts again lower, which says nothing
+    assert not ca._reader_was_reset({"reader": "b-0:0:0:1", "timeouts": 0x78}, ("b-0:0:0:1", 0x2))
+    assert not ca._reader_was_reset({}, ("b-0:0:0:1", 5))
+
+
 def test_a_reset_of_another_reader_does_not_hide_a_reinsert(tmp_path, sysm, monkeypatch):
     insert_jobs(monkeypatch)
     sysm.add(DEV, card_dir(tmp_path), uuid=VOL, mounted=None)
