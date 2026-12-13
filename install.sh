@@ -12,7 +12,7 @@
 
 set -e
 
-INSTALL_VERSION="1.19.1"
+INSTALL_VERSION="1.19.2"
 VENV_DIR="/opt/avcardtool/venv"
 SYMLINK="/usr/local/bin/avcardtool"
 
