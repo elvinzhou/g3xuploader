@@ -129,9 +129,11 @@ only take the card lock.
   only after the unmount, and a mail failure is logged, never raised. An insert job that finishes
   first waits up to 30 s (`PARTNER_WAIT`) for the other udev job to start, so the email is not sent in
   between. Scheduled runs mail only if they wrote or could not unmount. A repeat of the same news for
-  the same card within 10 minutes of the last one (`REPEAT_QUIET`, at most an hour of such repeats)
-  is not sent: a flaky reader that resets every few minutes does not flood the inbox, but a re-insert
-  after a quiet spell, or any new problem, is announced.
+  the same card is not sent when the reader's count of timed-out commands (SCSI `iotmo_cnt`) has
+  risen since the last message: the reader hung on the card and reset, and the card never left it,
+  however long ago that was. Without such a count, a repeat within 10 minutes of the last one
+  (`REPEAT_QUIET`, at most an hour of such repeats) is not sent. A re-insert after a quiet spell,
+  or any new problem, is announced.
 - **Killed jobs.** Every unit has `ExecStopPost=-avcardtool cards release-abandoned`, which unmounts
   cards whose jobs are all gone and sends the email they could not.
 - **Dry run** changes nothing: it only undoes a read-only mount it made itself and records no state.
