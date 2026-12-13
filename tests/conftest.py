@@ -86,7 +86,7 @@ class FakeSystem:
     def add(self, device, card_dir, uuid="ABCD-1234", mounted=None, label="", ro_only=False):
         """mounted: None, "ro" or "rw" (as found at the start)."""
         self.devices[device] = dict(dir=Path(card_dir), uuid=uuid, label=label, size="8G",
-                                    ro_only=ro_only, seq=1)
+                                    ro_only=ro_only, seq=1, timeouts=0)
         if mounted:
             self.mounts[device] = dict(target=str(card_dir), ro=mounted == "ro", id=self._id())
         return device
@@ -99,6 +99,11 @@ class FakeSystem:
             d["dir"] = Path(card_dir)
         if uuid is not None:
             d["uuid"] = uuid
+
+    def reader_reset(self, device):
+        """The reader timed out on the card and reset: a new diskseq, and a higher timeout count."""
+        self.devices[device]["timeouts"] += 1
+        self.swap(device)
 
     def go_readonly(self, device):
         """The kernel remounted it read-only after filesystem errors."""
@@ -179,6 +184,10 @@ class FakeSystem:
         d = self.devices.get(str(device))
         return f"boot-{d['seq']}" if d else None
 
+    def reader_timeouts(self, device):
+        d = self.devices.get(str(device))
+        return (f"boot-{Path(str(device)).name}", d["timeouts"]) if d else None
+
 
 @pytest.fixture
 def fake_system(monkeypatch, tmp_path):
@@ -189,6 +198,7 @@ def fake_system(monkeypatch, tmp_path):
     # Tests mount in tmp_path; the real code only unmounts below /media and /run/media.
     monkeypatch.setattr(card_access, "MANAGED_ROOTS", ("/media/", "/run/media/", f"{tmp_path}/"))
     monkeypatch.setattr(card_access, "media_sequence", system.sequence)
+    monkeypatch.setattr(card_access, "reader_timeouts", system.reader_timeouts)
     monkeypatch.setattr(card_access, "UNMOUNT_RETRY_DELAYS", (0, 0, 0, 0))
     monkeypatch.setattr(card_access, "PARTNER_WAIT", 0.2)
     return system

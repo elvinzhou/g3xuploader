@@ -532,6 +532,67 @@ def test_repeats_stop_after_an_hour_even_if_the_reader_keeps_resetting(tmp_path,
     assert len(mail.card_mail()) == 2
 
 
+def test_a_card_left_in_a_resetting_reader_is_announced_once(tmp_path, sysm, monkeypatch):
+    insert_jobs(monkeypatch)
+    sysm.add(DEV, card_dir(tmp_path), uuid=VOL, mounted=None)
+    mail = Mail(sysm)
+    now = [1_000_000.0]
+    monkeypatch.setattr(ca.time, "time", lambda: now[0])
+
+    def read(problem=None):
+        with job(tmp_path, mail, ca.JOB_LOGS, DEV) as logs, job(tmp_path, mail, ca.JOB_NAVDATA, DEV) as nav:
+            logs.card(DEV, VOL)
+            card = nav.card(DEV, VOL)
+            if problem:
+                card.problem(problem)
+            with card.access() as access:
+                access.inspect()
+
+    read()
+    assert len(mail.card_mail()) == 1
+    for gap in (25, 18, 27, 22, 10, 20, 600):     # minutes between re-reads, overnight at the end
+        sysm.reader_reset(DEV)
+        now[0] += gap * 60
+        read()
+    assert len(mail.card_mail()) == 1             # the card never left the reader: quiet
+    sysm.reader_reset(DEV)
+    now[0] += 60
+    read(problem="The flight logs could not be read")
+    assert len(mail.card_mail()) == 2             # bad news still goes out
+    sysm.swap(DEV)                                # taken out and put back: no timeouts
+    now[0] += ca.REPEAT_QUIET + 1
+    read()
+    assert len(mail.card_mail()) == 3             # a real re-insert is announced
+
+
+def test_reader_counters_parse_as_hex_and_a_recreated_device_is_not_a_reset():
+    assert ca._reader_was_reset({"reader": "b-0:0:0:1", "timeouts": int("0x20", 0)}, ("b-0:0:0:1", 0x21))
+    # the block device was recreated: its count starts again lower, which says nothing
+    assert not ca._reader_was_reset({"reader": "b-0:0:0:1", "timeouts": 0x78}, ("b-0:0:0:1", 0x2))
+    assert not ca._reader_was_reset({}, ("b-0:0:0:1", 5))
+
+
+def test_a_reset_of_another_reader_does_not_hide_a_reinsert(tmp_path, sysm, monkeypatch):
+    insert_jobs(monkeypatch)
+    sysm.add(DEV, card_dir(tmp_path), uuid=VOL, mounted=None)
+    sysm.add(DEV2, card_dir(tmp_path, "other"), uuid=OTHER_VOL, mounted=None)
+    mail = Mail(sysm)
+    now = [1_000_000.0]
+    monkeypatch.setattr(ca.time, "time", lambda: now[0])
+
+    def read(dev, vol):
+        with job(tmp_path, mail, ca.JOB_NAVDATA, dev) as nav:
+            with nav.card(dev, vol).access() as access:
+                access.inspect()
+
+    read(DEV, VOL)
+    sysm.reader_reset(DEV2)                       # the other reader's troubles
+    sysm.swap(DEV)
+    now[0] += ca.REPEAT_QUIET + 1
+    read(DEV, VOL)
+    assert len(mail.card_mail()) == 2
+
+
 def test_safe_to_remove_never_suggests_the_card_is_fit_to_fly(tmp_path, sysm, monkeypatch):
     insert_jobs(monkeypatch)
     sysm.add(DEV, card_dir(tmp_path), uuid=VOL, mounted=None)

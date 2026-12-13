@@ -27,7 +27,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 from avcardtool.core.utils import mount_device, unmount_block_device
 
@@ -142,6 +142,26 @@ def media_sequence(device: Path) -> Optional[str]:
         boot = Path('/proc/sys/kernel/random/boot_id').read_text()[:8]
         return f"{boot}-{(disk / 'diskseq').read_text().strip()}"
     except OSError:
+        return None
+
+
+def reader_timeouts(device: Path) -> Optional[Tuple[str, int]]:
+    """
+    (reader, count of its commands that timed out) for the reader holding ``device``, or None.
+
+    A reader that hangs on a card times out, resets and re-reads the card, and udev then
+    reports the card as inserted again, with a new diskseq like a real insert. The reader
+    stays connected through a reset, so its SCSI device and timeout count (iotmo_cnt)
+    survive it; taking a card out and putting it back times nothing out.
+    """
+    try:
+        disk = (Path('/sys/class/block') / device.name).resolve(strict=True)
+        if (disk / 'partition').exists():
+            disk = disk.parent
+        scsi = (disk / 'device').resolve(strict=True)
+        boot = Path('/proc/sys/kernel/random/boot_id').read_text()[:8]
+        return f"{boot}-{scsi.name}", int((scsi / 'iotmo_cnt').read_text().strip(), 0)
+    except (OSError, ValueError):
         return None
 
 
@@ -775,18 +795,33 @@ def release_abandoned(data_dir, log: logging.Logger, notifier: Optional[Callable
 # The "safe to remove" message
 # ---------------------------------------------------------------------------
 
-def _is_repeat(last: Dict[str, Any], problems: bool, now: float) -> bool:
+def _reader_was_reset(last: Dict[str, Any], reader: Optional[Tuple[str, int]]) -> bool:
+    """Whether the reader that last reported this card has timed out (and reset) since."""
+    return (reader is not None and last.get("reader") == reader[0]
+            and isinstance(last.get("timeouts"), int) and reader[1] > last["timeouts"])
+
+
+def _reader_record(reader: Optional[Tuple[str, int]]) -> Dict[str, Any]:
+    return {"reader": reader[0], "timeouts": reader[1]} if reader else {}
+
+
+def _is_repeat(last: Dict[str, Any], problems: bool, now: float, reset: bool = False) -> bool:
     """
     Whether a message about an untouched card would only repeat the previous one.
 
     A reader that resets makes udev report its card as inserted again, possibly many times.
-    Stay quiet while such repeats come within REPEAT_QUIET of each other, but for no more
-    than REPEAT_MAX after the last message. A real re-insert is silent for 10 minutes at most
-    unless the reader keeps resetting. Bad news, or good news after bad, is never a repeat.
+    When the reader's timeout count shows it reset since the last message (``reset``), the
+    card never left it: stay quiet however long ago that was. Otherwise (no count, or the card
+    moved to another reader) stay quiet while repeats come within REPEAT_QUIET of each other,
+    but for no more than REPEAT_MAX after the last message. A real re-insert is silent for
+    10 minutes at most unless the reader keeps resetting. Bad news, or good news after bad,
+    is never a repeat.
     """
-    return (not last.get("unsafe")
-            and not (problems and not last.get("problems"))
-            and 0 <= now - last.get("last", 0) < REPEAT_QUIET
+    if last.get("unsafe") or (problems and not last.get("problems")):
+        return False
+    if reset:
+        return True
+    return (0 <= now - last.get("last", 0) < REPEAT_QUIET
             and 0 <= now - last.get("sent", 0) < REPEAT_MAX)
 
 
@@ -834,6 +869,7 @@ def _conclude_card(card: Card):
     now = time.time()
     with _json_state(_cards_dir(run.data_dir) / "messages") as memory:
         last = memory.get(key) or {}
+        reader = reader_timeouts(device)
         if not error:
             if on_system_disk(device) or list_mounts(device):
                 return None     # the Pi's own disk, or mounted by the user: not ours to announce
@@ -842,13 +878,16 @@ def _conclude_card(card: Card):
                 return None
             if scheduled and not wrote and not last.get("unsafe"):
                 return None
-            if not worked and _is_repeat(last, bool(problems), now):
-                run.log.info(f"{device}: same card again and nothing new was done, no message")
-                memory[key] = {**last, "last": now}
+            reset = _reader_was_reset(last, reader)
+            if not worked and _is_repeat(last, bool(problems), now, reset):
+                run.log.info(f"{device}: same card again and nothing new was done"
+                             f"{' (the reader reset)' if reset else ''}, no message")
+                memory[key] = {**last, "last": now, **_reader_record(reader)}
                 return None
 
     event = build_card_removal_event(
         device=str(device), avionics=first("avionics"), aircraft=first("aircraft"), label=first("label"),
         size=first("size"), volume_id=first("volume"), done=[d for r in reports for d in r["done"]],
         problems=problems, unmount_error=error, exchanged=bool(error) and card.exchanged)
-    return event, key, {"sent": now, "last": now, "problems": bool(problems), "unsafe": bool(error)}
+    return event, key, {"sent": now, "last": now, "problems": bool(problems), "unsafe": bool(error),
+                        **_reader_record(reader)}
