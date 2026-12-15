@@ -6,10 +6,23 @@ navdata auto-update) and delivered by NotificationManager through the
 configured backends. See NOTIFICATIONS_DESIGN.md for the full design.
 """
 
+import hashlib
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, List
+
+# Kernel names a card reader gets (sdg1, sdi, mmcblk0p1). A reader that resets, or a card
+# moved to another slot, comes back under a different one, so they are left out when
+# deciding whether a message only repeats an earlier one.
+_DEVICE_NAMES = re.compile(r"\b(?:sd[a-z]{1,3}|mmcblk\d+(?:p(?=\d)))\d*\b")
+
+
+def repeat_fingerprint(*texts: str) -> str:
+    """A short hash of ``texts`` that is the same for the same failure on any reader."""
+    joined = "\n".join(_DEVICE_NAMES.sub("sdX", t or "") for t in texts)
+    return hashlib.sha256(joined.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 class Severity(str, Enum):

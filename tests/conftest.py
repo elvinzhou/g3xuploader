@@ -202,3 +202,10 @@ def fake_system(monkeypatch, tmp_path):
     monkeypatch.setattr(card_access, "UNMOUNT_RETRY_DELAYS", (0, 0, 0, 0))
     monkeypatch.setattr(card_access, "PARTNER_WAIT", 0.2)
     return system
+
+
+@pytest.fixture(autouse=True)
+def network_is_up(monkeypatch):
+    """The navdata job waits for Garmin's hosts to resolve; tests must not depend on real DNS."""
+    import avcardtool.cli
+    monkeypatch.setattr(avcardtool.cli, "_wait_for_garmin", lambda cfg, log: True)

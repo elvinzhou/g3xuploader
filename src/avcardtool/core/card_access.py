@@ -52,6 +52,7 @@ TRANSIENT_MOUNT_ERRORS = ("Timeout was reached", "Error connecting to the udisks
 PARTNER_WAIT = 30.0                   # how long the first insert job waits for the other to start
 REPEAT_QUIET = 600.0                  # see _is_repeat()
 REPEAT_MAX = 3600.0
+REPEAT_BAD_WINDOW = 86400.0           # see _recent_bad()
 
 JOB_LOGS = "logs"
 JOB_NAVDATA = "navdata"
@@ -815,7 +816,7 @@ def _is_repeat(last: Dict[str, Any], problems: bool, now: float, reset: bool = F
     moved to another reader) stay quiet while repeats come within REPEAT_QUIET of each other,
     but for no more than REPEAT_MAX after the last message. A real re-insert is silent for
     10 minutes at most unless the reader keeps resetting. Bad news, or good news after bad,
-    is never a repeat.
+    is never a repeat here; the caller holds back bad news it already sent (_recent_bad()).
     """
     if last.get("unsafe") or (problems and not last.get("problems")):
         return False
@@ -825,11 +826,28 @@ def _is_repeat(last: Dict[str, Any], problems: bool, now: float, reset: bool = F
             and 0 <= now - last.get("sent", 0) < REPEAT_MAX)
 
 
+def _recent_bad(last: Dict[str, Any], now: float) -> Dict[str, float]:
+    """
+    The bad news already sent about this card in the last REPEAT_BAD_WINDOW: fingerprint -> when.
+
+    A failing card left in a reader that keeps resetting is read again every 10-30 minutes,
+    fails the same way and would send the same "check it" or "do NOT remove" message each
+    time, at a hangar where nobody can take it out. The same bad news, when nothing new was
+    done, is sent once a day; different bad news, or good news, is sent at once.
+    """
+    bad = last.get("bad")
+    if not isinstance(bad, dict):
+        return {}
+    return {k: v for k, v in bad.items()
+            if isinstance(v, (int, float)) and 0 <= now - v < REPEAT_BAD_WINDOW}
+
+
 def _conclude_card(card: Card):
     """
     No job is left on this card (its .jobs lock is held exclusively): make sure it is
     unmounted, take all reports, and decide what to tell the user.
     """
+    from avcardtool.notifications.base import repeat_fingerprint
     from avcardtool.notifications.events import build_card_removal_event
 
     run, device = card.run, card.device
@@ -870,6 +888,10 @@ def _conclude_card(card: Card):
     with _json_state(_cards_dir(run.data_dir) / "messages") as memory:
         last = memory.get(key) or {}
         reader = reader_timeouts(device)
+        bad_news = bool(problems or error)
+        fingerprint = repeat_fingerprint(*sorted(set(problems)), error or "")
+        recent = _recent_bad(last, now) if bad_news else {}
+        new_bad_news = bad_news and fingerprint not in recent
         if not error:
             if on_system_disk(device) or list_mounts(device):
                 return None     # the Pi's own disk, or mounted by the user: not ours to announce
@@ -879,15 +901,22 @@ def _conclude_card(card: Card):
             if scheduled and not wrote and not last.get("unsafe"):
                 return None
             reset = _reader_was_reset(last, reader)
-            if not worked and _is_repeat(last, bool(problems), now, reset):
+            if not worked and not new_bad_news and _is_repeat(last, bool(problems), now, reset):
                 run.log.info(f"{device}: same card again and nothing new was done"
                              f"{' (the reader reset)' if reset else ''}, no message")
                 memory[key] = {**last, "last": now, **_reader_record(reader)}
                 return None
+        if bad_news and not worked and not new_bad_news:
+            run.log.info(f"{device}: same card, same problems as a message sent in the last "
+                         f"{REPEAT_BAD_WINDOW / 3600:.0f}h and nothing new was done, no message")
+            memory[key] = {**last, "last": now, **_reader_record(reader)}
+            return None
+        if bad_news:
+            recent[fingerprint] = now
 
     event = build_card_removal_event(
         device=str(device), avionics=first("avionics"), aircraft=first("aircraft"), label=first("label"),
         size=first("size"), volume_id=first("volume"), done=[d for r in reports for d in r["done"]],
         problems=problems, unmount_error=error, exchanged=bool(error) and card.exchanged)
     return event, key, {"sent": now, "last": now, "problems": bool(problems), "unsafe": bool(error),
-                        **_reader_record(reader)}
+                        "bad": recent, **_reader_record(reader)}
