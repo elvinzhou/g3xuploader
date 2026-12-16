@@ -569,3 +569,101 @@ class TestNotificationsConfig:
         }))
         cfg = Config(config_path=config_path)
         assert cfg.validate() is True
+
+
+# ============================================================================
+# Log details on failure notifications
+# ============================================================================
+
+from avcardtool.notifications import log_context
+
+
+@pytest.fixture
+def recent_log(monkeypatch):
+    import logging
+    handler = log_context.RecentLogHandler()
+    monkeypatch.setattr(log_context, "_handler", handler)
+    log = logging.getLogger("avcardtool.test_details")
+    log.addHandler(handler)
+    log.setLevel(logging.DEBUG)
+    yield log
+    log.removeHandler(handler)
+
+
+class TestLogDetails:
+
+    def test_recent_handler_keeps_app_lines_and_drops_library_debug(self, recent_log):
+        import logging
+        recent_log.debug("debug noise")
+        recent_log.info("copying flight logs")
+        recent_log.error("EIO reading data_log")
+        lib = logging.LogRecord("urllib3.connectionpool", logging.INFO, "", 0, "GET /", None, None)
+        log_context._handler.handle(lib)
+        lines = log_context.recent_app_lines()
+        assert len(lines) == 2
+        assert "copying flight logs" in lines[0]
+        assert "[ERROR] avcardtool.test_details: EIO reading data_log" in lines[1]
+
+    def test_device_names(self):
+        assert log_context.device_names("Could not read SD card /dev/sdg1: x", "mmcblk0p1 sdg") \
+            == ["sdg", "mmcblk0"]
+
+    def test_kernel_lines_filtered_to_device_and_trouble(self, monkeypatch):
+        monkeypatch.setattr(log_context, "_read_kernel_log", lambda m: [
+            "kernel: sd 0:0:0:1: [sdg] 62333952 512-byte logical blocks",
+            "kernel: brcmfmac: power management disabled",
+            "kernel: I/O error, dev sdi, sector 36096",
+            "kernel: sdg: sdg1",
+        ])
+        lines = log_context.recent_kernel_lines(["sdg"])
+        assert lines == [
+            "kernel: sd 0:0:0:1: [sdg] 62333952 512-byte logical blocks",
+            "kernel: I/O error, dev sdi, sector 36096",
+            "kernel: sdg: sdg1",
+        ]
+
+    def test_unreadable_kernel_log_leaves_section_out(self, recent_log, monkeypatch):
+        monkeypatch.setattr(log_context, "_run", lambda cmd: None)
+        recent_log.warning("udisks mount failed")
+        details = log_context.build_log_details("Could not read SD card /dev/sdg")
+        assert details.startswith("Recent log (this run):")
+        assert "Kernel messages" not in details
+
+    def test_error_gets_details_and_repeat_check_ignores_them(
+            self, tmp_path, fake_backend_registry, monkeypatch):
+        calls = iter(["first details", "different details"])
+        monkeypatch.setattr(manager_mod, "build_log_details", lambda *t: next(calls))
+        manager = make_manager(tmp_path)
+        manager.notify(make_event(Severity.ERROR, "processing_error"))
+        manager.notify(make_event(Severity.ERROR, "processing_error"))
+        sent = manager.backends[0].sent
+        assert len(sent) == 1
+        assert sent[0].details == "first details"
+        assert sent[0].body == "Test body"
+
+    def test_info_gets_no_details(self, tmp_path, fake_backend_registry, monkeypatch):
+        monkeypatch.setattr(manager_mod, "build_log_details", lambda *t: "should not appear")
+        manager = make_manager(tmp_path)
+        manager.notify(make_event(Severity.INFO))
+        assert manager.backends[0].sent[0].details == ""
+
+    def test_can_be_turned_off(self, tmp_path, fake_backend_registry, monkeypatch):
+        monkeypatch.setattr(manager_mod, "build_log_details", lambda *t: "should not appear")
+        manager = make_manager(tmp_path)
+        manager.config.include_log_details = False
+        manager.notify(make_event(Severity.ERROR))
+        assert manager.backends[0].sent[0].details == ""
+
+    @mock.patch("avcardtool.notifications.backends.email_smtp.smtplib.SMTP")
+    def test_email_body_carries_details(self, smtp_cls):
+        event = make_event(Severity.ERROR)
+        event.details = "Recent log (this run):\n  12:00:00 [ERROR] x: boom"
+        EmailBackend(email_config()).send(event)
+        body = smtp_cls.return_value.send_message.call_args[0][0].get_content()
+        assert body.startswith("Test body")
+        assert "Details" in body and "[ERROR] x: boom" in body
+
+    def test_config_option_loads(self, tmp_path):
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps({"notifications": {"enabled": True, "include_log_details": False}}))
+        assert Config(config_path=path).notifications.include_log_details is False

@@ -144,6 +144,8 @@ class NotificationsConfig:
         "processing_error": True,
     })
     backends: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # Append recent log lines and kernel messages to warning and error emails.
+    include_log_details: bool = True
 
 
 @dataclass
@@ -299,6 +301,8 @@ class Config:
                 self.notifications.events.update(nc["events"])
             if "backends" in nc:
                 self.notifications.backends = nc["backends"]
+            self.notifications.include_log_details = bool(
+                nc.get("include_log_details", self.notifications.include_log_details))
 
         # Load system config
         if "system" in data:

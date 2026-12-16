@@ -45,6 +45,10 @@ def setup_logging(log_file: Optional[str] = None, log_level: str = "INFO") -> No
     console_handler.setFormatter(console_formatter)
     root_logger.addHandler(console_handler)
 
+    # Recent lines kept in memory so failure notifications can include them.
+    from avcardtool.notifications.log_context import install_recent_log_handler
+    install_recent_log_handler(root_logger)
+
     # File handler
     if log_file:
         try:

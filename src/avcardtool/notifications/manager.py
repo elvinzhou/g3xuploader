@@ -22,8 +22,10 @@ from avcardtool.notifications.base import (
     NotificationBackend,
     NotificationEvent,
     NotificationResult,
+    Severity,
     repeat_fingerprint,
 )
+from avcardtool.notifications.log_context import build_log_details
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +126,7 @@ class NotificationManager:
 
         if not event.timestamp:
             event.timestamp = datetime.now().isoformat(timespec="seconds")
+        self._add_details(event)
 
         results = [self._send_with_retry(backend, event) for backend in self.backends]
 
@@ -139,6 +142,17 @@ class NotificationManager:
                     f"Notification via {r.backend} failed for {event.event_type}: {r.message}"
                 )
         return results
+
+    def _add_details(self, event: NotificationEvent) -> None:
+        """Attach recent log lines to a warning or error, so it can be read without journalctl."""
+        if event.details or event.severity not in (Severity.WARNING, Severity.ERROR):
+            return
+        if not getattr(self.config, "include_log_details", True):
+            return
+        try:
+            event.details = build_log_details(event.title, event.body)
+        except Exception as e:
+            logger.debug(f"Could not gather log details for notification: {e}")
 
     def _send_with_retry(
         self, backend: NotificationBackend, event: NotificationEvent
@@ -196,6 +210,7 @@ class NotificationManager:
             return []
 
         tagged = dataclasses.replace(event, title=f"[DRY RUN] {event.title}")
+        self._add_details(tagged)
         results = [self._send_with_retry(backend, tagged) for backend in self.backends]
         for r in results:
             status = "sent" if r.success else f"failed: {r.message}"

@@ -97,6 +97,8 @@ class EmailBackend(NotificationBackend):
         msg["Message-ID"] = make_msgid()
 
         body = event.body
+        if event.details:
+            body = f"{body}\n\n{'=' * 20} Details {'=' * 20}\n\n{event.details}"
         if event.timestamp:
             body = f"{body}\n\n-- \nAVCardTool {event.event_type} at {event.timestamp}"
         msg.set_content(body)

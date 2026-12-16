@@ -223,6 +223,16 @@ Email backend behavior:
 - `use_tls: true` → STARTTLS on port 587 (the common case);
   `smtp_port: 465` with `use_tls: true` → implicit TLS (`SMTP_SSL`).
   Plaintext SMTP is allowed only for `localhost` relays.
+- Warning and error emails end with a "Details" section so they can be
+  diagnosed without logging in to run `journalctl`: the last 40 lines this
+  run logged at INFO or above (kept in memory by
+  `notifications/log_context.py`), and kernel messages from the last 15
+  minutes that name the card's reader or report storage trouble (I/O
+  errors, resets), read with `journalctl -k` or `dmesg`. The kernel part
+  needs the service user in the `adm` or `systemd-journal` group and is
+  left out otherwise. The details are kept out of the body, so they don't
+  defeat the once-a-day repeat check. `"include_log_details": false` in
+  `notifications` turns this off.
 - Plain-text body only (§7 examples). A structured `application/json`
   attachment was considered and deferred: nothing machine-parses the mail
   today, and text-only reads better on phones. The structured payload
