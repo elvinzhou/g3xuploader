@@ -39,6 +39,9 @@ class NotificationEvent:
     body: str                # multi-line human-readable text
     data: Dict[str, Any] = field(default_factory=dict)
     timestamp: str = ""      # ISO-8601 local time; filled by the manager if empty
+    # Log lines gathered when a failure is sent (log_context.build_log_details). Kept out
+    # of body so that the repeat check, which hashes title and body, isn't defeated by them.
+    details: str = ""
 
 
 @dataclass
