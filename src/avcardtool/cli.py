@@ -2920,6 +2920,27 @@ def _run_firmware_step(ctx, device: Optional[Path], restored=None, run=None) -> 
         _flog.exception("Firmware step failed")
 
 
+def _wait_for_garmin(cfg, log) -> bool:
+    """
+    Wait (up to network_wait_seconds) for Garmin's hosts to resolve. A card read at boot can
+    beat Wi-Fi/DNS; the flight log job waits for its upload services the same way, instead
+    of failing the card's database job with "Temporary failure in name resolution".
+    """
+    from urllib.parse import urlparse
+    from avcardtool.core.network import hosts_resolve, wait_for_hosts
+    from avcardtool.navdata.garmin.auth import FLYGARMIN_BASE, GARMIN_SSO_BASE
+    hosts = {urlparse(FLYGARMIN_BASE).hostname, urlparse(GARMIN_SSO_BASE).hostname}
+    if hosts_resolve(hosts):
+        return True
+    wait = cfg.system.network_wait_seconds
+    log.info(f"Waiting up to {wait}s for the network ({', '.join(sorted(hosts))})...")
+    if wait_for_hosts(hosts, wait):
+        log.info("Network is up")
+        return True
+    log.warning("Network still unavailable; trying anyway")
+    return False
+
+
 def _navdata_auto_update_impl(ctx, device: Optional[Path], run) -> None:
     import datetime
     import logging as _logging
@@ -2943,6 +2964,8 @@ def _navdata_auto_update_impl(ctx, device: Optional[Path], run) -> None:
     )
 
     notify_manager = _notification_manager(cfg)
+
+    _wait_for_garmin(cfg, _log)
 
     # ---------------------------------------------------------------
     # Authenticate

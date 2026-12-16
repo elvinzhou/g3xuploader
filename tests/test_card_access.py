@@ -565,6 +565,68 @@ def test_a_card_left_in_a_resetting_reader_is_announced_once(tmp_path, sysm, mon
     assert len(mail.card_mail()) == 3             # a real re-insert is announced
 
 
+def test_a_failing_card_left_in_a_resetting_reader_reports_its_problem_once_a_day(tmp_path, sysm, monkeypatch):
+    # An unattended hangar Pi: the card fails the same way on every reset and nobody can pull it.
+    insert_jobs(monkeypatch)
+    sysm.add(DEV, card_dir(tmp_path), uuid=VOL, mounted=None)
+    mail = Mail(sysm)
+    now = [1_000_000.0]
+    monkeypatch.setattr(ca.time, "time", lambda: now[0])
+    io_error = f"The flight logs could not be read: [Errno 5] Input/output error: '/media/pi/{VOL}/data_log'"
+
+    def read(*problems):
+        with job(tmp_path, mail, ca.JOB_LOGS, DEV) as logs, job(tmp_path, mail, ca.JOB_NAVDATA, DEV) as nav:
+            logs.card(DEV, VOL)
+            card = nav.card(DEV, VOL)
+            for problem in problems:
+                card.problem(problem)
+            with card.access() as access:
+                access.inspect()
+
+    read(io_error)
+    assert len(mail.card_mail()) == 1
+    for gap in (15, 20, 18, 17, 19, 600):         # minutes between re-reads, overnight at the end
+        sysm.reader_reset(DEV)
+        now[0] += gap * 60
+        read(io_error)
+    assert len(mail.card_mail()) == 1             # same problem, nothing done: quiet
+    sysm.reader_reset(DEV)
+    now[0] += 60
+    read(io_error, "Firmware step failed for /dev/sdb1")
+    assert len(mail.card_mail()) == 2             # a new problem goes out at once
+    sysm.reader_reset(DEV)
+    now[0] += 60
+    read(io_error)
+    assert len(mail.card_mail()) == 2             # ...and the earlier one is still known
+    now[0] += ca.REPEAT_BAD_WINDOW
+    sysm.reader_reset(DEV)
+    read(io_error)
+    assert len(mail.card_mail()) == 3             # still failing a day later: reminded
+
+
+def test_a_card_that_cannot_be_unmounted_is_not_reported_on_every_reset(tmp_path, sysm, monkeypatch):
+    insert_jobs(monkeypatch)
+    sysm.add(DEV, card_dir(tmp_path), uuid=VOL, mounted="rw")
+    sysm.unmount_busy[DEV] = 10_000
+    mail = Mail(sysm)
+    now = [1_000_000.0]
+    monkeypatch.setattr(ca.time, "time", lambda: now[0])
+    monkeypatch.setattr(ca, "UNMOUNT_RETRY_DELAYS", ())
+
+    def read():
+        with job(tmp_path, mail, ca.JOB_NAVDATA, DEV) as nav:
+            with nav.card(DEV, VOL).access() as access:
+                access.inspect()
+
+    for _ in range(4):
+        read()
+        now[0] += 20 * 60
+    assert [e.event_type for e in mail.card_mail()] == ["card_do_not_remove"]
+    sysm.unmount_busy[DEV] = 0                    # it comes free: that is news
+    read()
+    assert [e.event_type for e in mail.card_mail()] == ["card_do_not_remove", "card_safe_to_remove"]
+
+
 def test_reader_counters_parse_as_hex_and_a_recreated_device_is_not_a_reset():
     assert ca._reader_was_reset({"reader": "b-0:0:0:1", "timeouts": int("0x20", 0)}, ("b-0:0:0:1", 0x21))
     # the block device was recreated: its count starts again lower, which says nothing

@@ -92,8 +92,11 @@ idempotent, quiet days cost one aircraft API call; when a new cycle is
 published, the card in the reader is updated overnight and a
 `navdata_updated` email announces it. Failures — most importantly an
 expired Garmin login, which would otherwise stop updates silently —
-produce ERROR notifications (auth alerts rate-limited to one per 24h). The firmware step runs at the
-end of the same run.
+produce ERROR notifications (auth alerts rate-limited to one per 24h). Flight log, navdata and
+firmware failures that repeat word for word (reader names aside) are sent once a day
+(`REPEAT_SUPPRESSED_EVENTS` in `notifications/manager.py`). Before it talks to flyGarmin the run waits
+up to `network_wait_seconds` for Garmin's hosts to resolve, as the flight log job does for its upload
+services, so a card read at boot does not fail on DNS. The firmware step runs at the end of the same run.
 
 ### Card Access, Unmounting and the "Safe to Remove" Email
 
@@ -133,7 +136,11 @@ only take the card lock.
   risen since the last message: the reader hung on the card and reset, and the card never left it,
   however long ago that was. Without such a count, a repeat within 10 minutes of the last one
   (`REPEAT_QUIET`, at most an hour of such repeats) is not sent. A re-insert after a quiet spell,
-  or any new problem, is announced.
+  or any new problem, is announced. Bad news (problems, or a card that could not be unmounted) is
+  sent once per card and then once a day (`REPEAT_BAD_WINDOW`) while it stays the same and nothing
+  new was done: a failing card left in a reader at an unattended hangar is read again on every
+  reader reset and would otherwise send the same "check it" or "do NOT remove" every few minutes.
+  Reader names (`sdg1`, `sdi1`) are left out of that comparison, since a reset can rename the card.
 - **Killed jobs.** Every unit has `ExecStopPost=-avcardtool cards release-abandoned`, which unmounts
   cards whose jobs are all gone and sends the email they could not.
 - **Dry run** changes nothing: it only undoes a read-only mount it made itself and records no state.

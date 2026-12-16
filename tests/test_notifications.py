@@ -9,6 +9,7 @@ import pytest
 from avcardtool.core.config import Config, NotificationsConfig
 from avcardtool.notifications import BACKENDS, NotificationManager
 from avcardtool.notifications import events as ev
+from avcardtool.notifications import manager as manager_mod
 from avcardtool.notifications.backends.email_smtp import EmailBackend, normalize_password
 from avcardtool.notifications.base import (
     NotificationBackend,
@@ -297,6 +298,41 @@ class TestNotificationManager:
         assert not manager.state_path.exists()
         # The next run must attempt again rather than being rate limited
         assert not manager._rate_limited("garmin_auth_expired")
+
+    def test_repeated_failure_is_sent_once_a_day(self, tmp_path, fake_backend_registry, monkeypatch):
+        manager = make_manager(tmp_path)
+        now = [1_000_000.0]
+        monkeypatch.setattr("avcardtool.notifications.manager.time.time", lambda: now[0])
+        io = "Could not read SD card /dev/{}: [Errno 5] Input/output error: '/media/pi/1234-ABCD/data_log'"
+
+        assert manager.notify(ev.build_processing_error_event(io.format("sdg1")))[0].success
+        now[0] += 900
+        # the same failure, after a reader reset gave the card another name: held back
+        assert manager.notify(ev.build_processing_error_event(io.format("sdi1"))) == []
+        # a different failure still goes out
+        other = ev.build_processing_error_event("Could not read SD card /dev/sdg1: Timeout was reached")
+        assert manager.notify(other)[0].success
+        # firmware and navdata failures are filtered the same way
+        fw = [("ERROR", "Firmware step failed for /dev/sdg1: [Errno 5] Input/output error")]
+        assert manager.notify(ev.build_firmware_update_failed_event(fw))[0].success
+        assert manager.notify(ev.build_firmware_update_failed_event(fw)) == []
+        # still failing a day later: sent again
+        now[0] += manager_mod.REPEAT_WINDOW
+        assert manager.notify(ev.build_processing_error_event(io.format("sdg1")))[0].success
+
+    def test_good_news_and_forced_events_are_never_held_back(self, tmp_path, fake_backend_registry):
+        manager = make_manager(tmp_path)
+        for _ in range(2):
+            assert manager.notify(make_event(event_type="flights_processed"))[0].success
+        failure = ev.build_processing_error_event("Could not read SD card /dev/sdg1: I/O error")
+        assert manager.notify(failure)[0].success
+        assert manager.notify(failure, force=True)[0].success
+
+    def test_failed_send_does_not_hold_back_the_next_try(self, tmp_path, fake_backend_registry, no_sleep):
+        manager = make_manager(tmp_path, backend_cfg={"enabled": True, "fail_times": 3})
+        failure = ev.build_processing_error_event("Could not read SD card /dev/sdg1: I/O error")
+        assert not manager.notify(failure)[0].success
+        assert manager.notify(failure)[0].success
 
     def test_timestamp_filled_in(self, tmp_path, fake_backend_registry):
         manager = make_manager(tmp_path)

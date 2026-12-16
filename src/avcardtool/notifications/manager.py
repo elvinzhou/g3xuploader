@@ -6,6 +6,7 @@ Guarantees to callers in the processing pipeline:
   * notify() never raises
   * per-backend delivery is retried with bounded backoff
   * event-type filtering and per-event rate limits come from config
+  * a failure that only repeats one already reported in the last day is not sent again
 """
 
 import dataclasses
@@ -21,6 +22,7 @@ from avcardtool.notifications.base import (
     NotificationBackend,
     NotificationEvent,
     NotificationResult,
+    repeat_fingerprint,
 )
 
 logger = logging.getLogger(__name__)
@@ -32,6 +34,13 @@ _RETRY_DELAYS = (2.0, 4.0)
 # garmin_auth_expired would otherwise repeat on every daily check until
 # the user re-authenticates.
 RATE_LIMITED_EVENTS = {"garmin_auth_expired": 86400.0}
+
+# Failures that are sent once and then held back while they repeat word for word (reader
+# names aside) for REPEAT_WINDOW seconds. A failing card left in a reader at an unattended
+# hangar is read again every time the reader resets, and fails the same way each time; a
+# different failure, or the same one a day later, is still sent.
+REPEAT_SUPPRESSED_EVENTS = {"processing_error", "navdata_update_failed", "firmware_update_failed"}
+REPEAT_WINDOW = 86400.0
 
 
 class NotificationManager:
@@ -108,6 +117,10 @@ class NotificationManager:
             if self._rate_limited(event.event_type):
                 logger.info(f"Skipping {event.event_type} notification (rate limited)")
                 return []
+            if self._repeated(event):
+                logger.info(f"Skipping {event.event_type} notification (same failure already "
+                            f"reported within {REPEAT_WINDOW / 3600:.0f}h)")
+                return []
 
         if not event.timestamp:
             event.timestamp = datetime.now().isoformat(timespec="seconds")
@@ -116,6 +129,7 @@ class NotificationManager:
 
         if any(r.success for r in results):
             self._record_sent(event.event_type)
+            self._record_repeat(event)
 
         for r in results:
             if r.success:
@@ -158,6 +172,8 @@ class NotificationManager:
         if not event.timestamp:
             event.timestamp = datetime.now().isoformat(timespec="seconds")
         skip = "" if force else self._skip_reason(event.event_type)
+        if not skip and not force and self._repeated(event):
+            skip = "the same failure was already reported within the last 24h"
         backends = ", ".join(b.name for b in self.backends) or "none"
 
         lines = [
@@ -209,6 +225,34 @@ class NotificationManager:
         try:
             state = self._load_state()
             state.setdefault("last_sent", {})[event_type] = time.time()
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            self.state_path.write_text(json.dumps(state, indent=2))
+        except Exception as e:
+            logger.warning(f"Could not persist notification state: {e}")
+
+    @staticmethod
+    def _fingerprint(event: NotificationEvent) -> str:
+        return repeat_fingerprint(event.event_type, event.title, event.body)
+
+    def _repeated(self, event: NotificationEvent) -> bool:
+        if event.event_type not in REPEAT_SUPPRESSED_EVENTS:
+            return False
+        last = self._load_state().get("repeats", {}).get(self._fingerprint(event))
+        try:
+            return bool(last) and 0 <= time.time() - float(last) < REPEAT_WINDOW
+        except (TypeError, ValueError):
+            return False
+
+    def _record_repeat(self, event: NotificationEvent) -> None:
+        if event.event_type not in REPEAT_SUPPRESSED_EVENTS:
+            return
+        try:
+            now = time.time()
+            state = self._load_state()
+            repeats = {k: v for k, v in state.get("repeats", {}).items()
+                       if isinstance(v, (int, float)) and 0 <= now - v < REPEAT_WINDOW}
+            repeats[self._fingerprint(event)] = now
+            state["repeats"] = repeats
             self.state_dir.mkdir(parents=True, exist_ok=True)
             self.state_path.write_text(json.dumps(state, indent=2))
         except Exception as e:
