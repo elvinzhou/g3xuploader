@@ -485,17 +485,18 @@ def test_daily_run_mails_only_when_it_wrote_or_could_not_unmount(tmp_path, sysm,
     assert [e.event_type for e in mail.card_mail()] == ([expected] if expected else [])
 
 
-def test_reader_resets_do_not_repeat_the_email_but_a_reinsert_later_does(tmp_path, sysm, monkeypatch):
+def test_reader_resets_and_reinserts_repeat_the_email_only_after_work_or_a_day(tmp_path, sysm, monkeypatch):
     insert_jobs(monkeypatch)
     sysm.add(DEV, card_dir(tmp_path), uuid=VOL, mounted=None)
     mail = Mail(sysm)
     now = [1_000_000.0]
     monkeypatch.setattr(ca.time, "time", lambda: now[0])
 
-    def insertion(problem=None):
+    def insertion(problem=None, worked=False):
         with job(tmp_path, mail, ca.JOB_LOGS, DEV) as logs, job(tmp_path, mail, ca.JOB_NAVDATA, DEV) as nav:
             logs.card(DEV, VOL)
             card = nav.card(DEV, VOL)
+            card.worked = worked
             if problem:
                 card.problem(problem)
             with card.access() as access:
@@ -511,13 +512,19 @@ def test_reader_resets_do_not_repeat_the_email_but_a_reinsert_later_does(tmp_pat
     assert len(mail.card_mail()) == 1             # resets a minute apart, nothing done: quiet
     now[0] += 60
     insertion(problem="Navigation Data could not be read")
-    assert len(mail.card_mail()) == 2             # bad news is never a repeat
+    assert len(mail.card_mail()) == 2             # new bad news is never a repeat
     now[0] += ca.REPEAT_QUIET + 1
     insertion()
-    assert len(mail.card_mail()) == 3             # quiet for 10 minutes: a real re-insert
+    assert len(mail.card_mail()) == 2             # re-inserted, but nothing was done to it: quiet
+    now[0] += 60
+    insertion(worked=True)
+    assert len(mail.card_mail()) == 3             # something was done to the card: announced
+    now[0] += ca.REPEAT_BAD_WINDOW + 1
+    insertion()
+    assert len(mail.card_mail()) == 4             # a day later: announced again
 
 
-def test_repeats_stop_after_an_hour_even_if_the_reader_keeps_resetting(tmp_path, sysm, monkeypatch):
+def test_an_untouched_card_is_not_announced_again_within_a_day(tmp_path, sysm, monkeypatch):
     insert_jobs(monkeypatch)
     sysm.add(DEV, card_dir(tmp_path), uuid=VOL, mounted=None)
     mail = Mail(sysm)
@@ -529,7 +536,7 @@ def test_repeats_stop_after_an_hour_even_if_the_reader_keeps_resetting(tmp_path,
                 access.inspect()
         sysm.swap(DEV)
         now[0] += 300
-    assert len(mail.card_mail()) == 2
+    assert len(mail.card_mail()) == 1             # nothing was ever done to it
 
 
 def test_a_card_left_in_a_resetting_reader_is_announced_once(tmp_path, sysm, monkeypatch):
@@ -562,7 +569,11 @@ def test_a_card_left_in_a_resetting_reader_is_announced_once(tmp_path, sysm, mon
     sysm.swap(DEV)                                # taken out and put back: no timeouts
     now[0] += ca.REPEAT_QUIET + 1
     read()
-    assert len(mail.card_mail()) == 3             # a real re-insert is announced
+    assert len(mail.card_mail()) == 2             # nothing was done to it: quiet
+    sysm.swap(DEV)
+    now[0] += ca.REPEAT_BAD_WINDOW + 1
+    read()
+    assert len(mail.card_mail()) == 3             # put back a day later: announced
 
 
 def test_a_failing_card_left_in_a_resetting_reader_reports_its_problem_once_a_day(tmp_path, sysm, monkeypatch):
@@ -683,7 +694,7 @@ def test_a_reset_of_another_reader_does_not_hide_a_reinsert(tmp_path, sysm, monk
     read(DEV, VOL)
     sysm.reader_reset(DEV2)                       # the other reader's troubles
     sysm.swap(DEV)
-    now[0] += ca.REPEAT_QUIET + 1
+    now[0] += ca.REPEAT_BAD_WINDOW + 1            # past the daily repeat, a re-insert is announced
     read(DEV, VOL)
     assert len(mail.card_mail()) == 2
 

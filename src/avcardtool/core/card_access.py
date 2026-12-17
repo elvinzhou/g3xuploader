@@ -910,6 +910,15 @@ def _conclude_card(card: Card):
                              f"{' (the reader reset)' if reset else ''}, no message")
                 memory[key] = {**last, "last": now, **_reader_record(reader)}
                 return None
+            if (not worked and not bad_news and last.get("sent") and not last.get("unsafe")
+                    and 0 <= now - last["sent"] < REPEAT_BAD_WINDOW):
+                # Read again (a reader reset, a re-insert, or a card that failed and then read
+                # fine), but nothing was done to it: at an unattended hangar this says nothing
+                # new. Once a day at most; after a "do NOT remove", always.
+                run.log.info(f"{device}: same card again, nothing was done to it since the last "
+                             f"message, no message")
+                memory[key] = {**last, "last": now, **_reader_record(reader)}
+                return None
         if bad_news and not worked and not new_bad_news:
             run.log.info(f"{device}: same card, same failed steps as messages sent in the last "
                          f"{REPEAT_BAD_WINDOW / 3600:.0f}h and nothing new was done, no message")

@@ -135,8 +135,10 @@ only take the card lock.
   the same card is not sent when the reader's count of timed-out commands (SCSI `iotmo_cnt`) has
   risen since the last message: the reader hung on the card and reset, and the card never left it,
   however long ago that was. Without such a count, a repeat within 10 minutes of the last one
-  (`REPEAT_QUIET`, at most an hour of such repeats) is not sent. A re-insert after a quiet spell,
-  or any new problem, is announced. Bad news (problems, or a card that could not be unmounted) is
+  (`REPEAT_QUIET`, at most an hour of such repeats) is not sent. Beyond that, a card that is read
+  again (a reset, a re-insert, or a failing card that read fine this time) but had nothing done to
+  it is announced at most once a day, unless the last message said "do NOT remove". A card that
+  was written to, had logs read or databases updated, or has a new problem is always announced. Bad news (problems, or a card that could not be unmounted) is
   sent once per card and then once a day (`REPEAT_BAD_WINDOW`) while nothing new was done and
   every step that failed was already reported: a failing card left in a reader at an unattended
   hangar is read again on every reader reset and would otherwise send a "check it" or "do NOT remove"
