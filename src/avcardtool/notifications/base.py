@@ -6,7 +6,6 @@ navdata auto-update) and delivered by NotificationManager through the
 configured backends. See NOTIFICATIONS_DESIGN.md for the full design.
 """
 
-import hashlib
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -19,10 +18,22 @@ from typing import Any, Dict, List
 _DEVICE_NAMES = re.compile(r"\b(?:sd[a-z]{1,3}|mmcblk\d+(?:p(?=\d)))\d*\b")
 
 
-def repeat_fingerprint(*texts: str) -> str:
-    """A short hash of ``texts`` that is the same for the same failure on any reader."""
-    joined = "\n".join(_DEVICE_NAMES.sub("sdX", t or "") for t in texts)
-    return hashlib.sha256(joined.encode("utf-8", "replace")).hexdigest()[:16]
+_NUMBERS = re.compile(r"\d+")
+
+
+def failure_step(message: str) -> str:
+    """
+    Which step failed, without why: the part of ``message`` before its first ": ".
+
+    A failing card does not fail the same way twice. Its reader resets and comes back under
+    another name, and the reason for one failed step changes from run to run ("target is
+    busy", "Timeout was reached", "Input/output error", "not a mountable filesystem"). What
+    the user needs to hear about once is the step: "The flight logs could not be read",
+    "could not unmount sdX", "Firmware step failed for sdX". Reader names and counts are
+    left out too ("3 flight log(s) could not be read").
+    """
+    head = (message or "").split(": ", 1)[0].strip().rstrip(".")
+    return _NUMBERS.sub("N", _DEVICE_NAMES.sub("sdX", head))
 
 
 class Severity(str, Enum):

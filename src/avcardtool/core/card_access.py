@@ -53,6 +53,7 @@ PARTNER_WAIT = 30.0                   # how long the first insert job waits for 
 REPEAT_QUIET = 600.0                  # see _is_repeat()
 REPEAT_MAX = 3600.0
 REPEAT_BAD_WINDOW = 86400.0           # see _recent_bad()
+UNMOUNT_STEP = "The card could not be unmounted"
 
 JOB_LOGS = "logs"
 JOB_NAVDATA = "navdata"
@@ -828,12 +829,15 @@ def _is_repeat(last: Dict[str, Any], problems: bool, now: float, reset: bool = F
 
 def _recent_bad(last: Dict[str, Any], now: float) -> Dict[str, float]:
     """
-    The bad news already sent about this card in the last REPEAT_BAD_WINDOW: fingerprint -> when.
+    The bad news already sent about this card in the last REPEAT_BAD_WINDOW: step -> when.
 
-    A failing card left in a reader that keeps resetting is read again every 10-30 minutes,
-    fails the same way and would send the same "check it" or "do NOT remove" message each
-    time, at a hangar where nobody can take it out. The same bad news, when nothing new was
-    done, is sent once a day; different bad news, or good news, is sent at once.
+    A failing card left in a reader that keeps resetting is read again every 10-30 minutes
+    and fails again, at a hangar where nobody can take it out, each time in other words
+    ("target is busy", "Timeout was reached", an I/O error, "not a mountable filesystem").
+    Bad news is therefore compared by the steps that failed (failure_step), with "could not
+    be unmounted" as one more step: when nothing new was done and every step was already
+    reported for this card in the last day, no message. A step that has not failed in the
+    last day, or good news, is sent at once.
     """
     bad = last.get("bad")
     if not isinstance(bad, dict):
@@ -847,7 +851,7 @@ def _conclude_card(card: Card):
     No job is left on this card (its .jobs lock is held exclusively): make sure it is
     unmounted, take all reports, and decide what to tell the user.
     """
-    from avcardtool.notifications.base import repeat_fingerprint
+    from avcardtool.notifications.base import failure_step
     from avcardtool.notifications.events import build_card_removal_event
 
     run, device = card.run, card.device
@@ -889,9 +893,9 @@ def _conclude_card(card: Card):
         last = memory.get(key) or {}
         reader = reader_timeouts(device)
         bad_news = bool(problems or error)
-        fingerprint = repeat_fingerprint(*sorted(set(problems)), error or "")
+        steps = {failure_step(p) for p in problems} | ({UNMOUNT_STEP} if error else set())
         recent = _recent_bad(last, now) if bad_news else {}
-        new_bad_news = bad_news and fingerprint not in recent
+        new_bad_news = bad_news and not steps <= set(recent)
         if not error:
             if on_system_disk(device) or list_mounts(device):
                 return None     # the Pi's own disk, or mounted by the user: not ours to announce
@@ -907,12 +911,12 @@ def _conclude_card(card: Card):
                 memory[key] = {**last, "last": now, **_reader_record(reader)}
                 return None
         if bad_news and not worked and not new_bad_news:
-            run.log.info(f"{device}: same card, same problems as a message sent in the last "
+            run.log.info(f"{device}: same card, same failed steps as messages sent in the last "
                          f"{REPEAT_BAD_WINDOW / 3600:.0f}h and nothing new was done, no message")
             memory[key] = {**last, "last": now, **_reader_record(reader)}
             return None
         if bad_news:
-            recent[fingerprint] = now
+            recent.update(dict.fromkeys(steps, now))
 
     event = build_card_removal_event(
         device=str(device), avionics=first("avionics"), aircraft=first("aircraft"), label=first("label"),

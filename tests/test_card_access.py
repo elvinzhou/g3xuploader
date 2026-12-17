@@ -604,6 +604,39 @@ def test_a_failing_card_left_in_a_resetting_reader_reports_its_problem_once_a_da
     assert len(mail.card_mail()) == 3             # still failing a day later: reminded
 
 
+def test_a_failing_card_that_fails_in_other_words_each_time_is_reported_once(tmp_path, sysm, monkeypatch):
+    # As seen on a hangar Pi: one dead card, a different udisks or kernel reason on every reset.
+    insert_jobs(monkeypatch)
+    sysm.add(DEV, card_dir(tmp_path), uuid=VOL, mounted=None)
+    mail = Mail(sysm)
+    now = [1_000_000.0]
+    monkeypatch.setattr(ca.time, "time", lambda: now[0])
+    reasons = [f"[Errno 5] Input/output error: '/media/pi/{VOL}/data_log'",
+               "Failed to mount /dev/sdb1: udisksctl: Object /org/freedesktop/UDisks2/block_devices/sdb1 "
+               "is not a mountable filesystem.",
+               "Failed to mount /dev/sdb1: udisksctl: Error connecting to the udisks daemon: Timeout was reached"]
+
+    def read(*problems):
+        with job(tmp_path, mail, ca.JOB_LOGS, DEV) as logs, job(tmp_path, mail, ca.JOB_NAVDATA, DEV) as nav:
+            logs.card(DEV, VOL)
+            card = nav.card(DEV, VOL)
+            for problem in problems:
+                card.problem(problem)
+            with card.access() as access:
+                access.inspect()
+
+    read(f"The flight logs could not be read: {reasons[0]}", "The database/firmware job stopped unexpectedly.")
+    for i in range(1, 7):
+        sysm.reader_reset(DEV)
+        now[0] += 20 * 60
+        read(f"The flight logs could not be read: {reasons[i % 3]}")
+    assert len(mail.card_mail()) == 1
+    sysm.reader_reset(DEV)
+    now[0] += 60
+    read(f"The flight logs could not be read: {reasons[1]}", "Firmware step failed for /dev/sdb1: busy")
+    assert len(mail.card_mail()) == 2             # a step that had not failed before
+
+
 def test_a_card_that_cannot_be_unmounted_is_not_reported_on_every_reset(tmp_path, sysm, monkeypatch):
     insert_jobs(monkeypatch)
     sysm.add(DEV, card_dir(tmp_path), uuid=VOL, mounted="rw")
