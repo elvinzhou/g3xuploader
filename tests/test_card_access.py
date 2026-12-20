@@ -600,6 +600,7 @@ def test_a_card_left_in_a_resetting_reader_is_announced_once(tmp_path, sysm, mon
 
 
 def test_a_failing_card_left_in_a_resetting_reader_reports_its_problem_once_a_day(tmp_path, sysm, monkeypatch):
+    monkeypatch.setattr(ca, "FAILING_RUNS", 1000)    # the jobs keep running here
     # An unattended hangar Pi: the card fails the same way on every reset and nobody can pull it.
     insert_jobs(monkeypatch)
     sysm.add(DEV, card_dir(tmp_path), uuid=VOL, mounted=None)
@@ -639,6 +640,7 @@ def test_a_failing_card_left_in_a_resetting_reader_reports_its_problem_once_a_da
 
 
 def test_a_failing_card_that_fails_in_other_words_each_time_is_reported_once(tmp_path, sysm, monkeypatch):
+    monkeypatch.setattr(ca, "FAILING_RUNS", 1000)    # the jobs keep running here
     # As seen on a hangar Pi: one dead card, a different udisks or kernel reason on every reset.
     insert_jobs(monkeypatch)
     sysm.add(DEV, card_dir(tmp_path), uuid=VOL, mounted=None)
@@ -672,6 +674,7 @@ def test_a_failing_card_that_fails_in_other_words_each_time_is_reported_once(tmp
 
 
 def test_a_card_that_cannot_be_unmounted_is_not_reported_on_every_reset(tmp_path, sysm, monkeypatch):
+    monkeypatch.setattr(ca, "FAILING_RUNS", 1000)    # the jobs keep running here
     insert_jobs(monkeypatch)
     sysm.add(DEV, card_dir(tmp_path), uuid=VOL, mounted="rw")
     sysm.unmount_busy[DEV] = 10_000
@@ -971,3 +974,47 @@ def test_without_card_messages_the_job_still_sends_its_own(daily):
     _run_daily(daily)
     failed = [e for e in daily.mail.events if e.event_type == "navdata_update_failed"]
     assert failed and "connection reset" in failed[0].body
+
+
+def test_a_card_that_failed_three_times_in_a_day_is_left_alone_for_a_day(tmp_path, sysm, monkeypatch):
+    insert_jobs(monkeypatch)
+    sysm.add(DEV, card_dir(tmp_path), uuid=VOL, mounted=None)
+    mail = Mail(sysm)
+    now = [1_000_000.0]
+    monkeypatch.setattr(ca.time, "time", lambda: now[0])
+    io_error = f"The flight logs could not be read: [Errno 5] Input/output error: '/media/pi/{VOL}/data_log'"
+
+    def read():
+        with job(tmp_path, mail, ca.JOB_LOGS, DEV) as logs, job(tmp_path, mail, ca.JOB_NAVDATA, DEV) as nav:
+            assert logs.resting(VOL) is None
+            logs.card(DEV, VOL)
+            card = nav.card(DEV, VOL)
+            card.problem(io_error)
+            with card.access() as access:
+                access.inspect()
+        sysm.reader_reset(DEV)
+        now[0] += 20 * 60
+
+    read()
+    read()
+    assert len(mail.card_mail()) == 1                 # the same failure: told once
+    read()
+    assert len(mail.card_mail()) == 2                 # the third: replace it, left alone for a day
+    assert "replace it" in mail.card_mail()[-1].body
+    with job(tmp_path, mail, ca.JOB_LOGS, DEV) as logs:
+        assert "left alone until" in logs.resting(VOL)
+    monkeypatch.setenv("AVCARDTOOL_TRIGGER", "manual")
+    with job(tmp_path, mail, ca.JOB_LOGS, DEV) as typed:
+        assert typed.resting(VOL) is None             # a command typed by hand goes ahead
+    insert_jobs(monkeypatch)
+    now[0] += ca.REPEAT_BAD_WINDOW
+    with job(tmp_path, mail, ca.JOB_LOGS, DEV) as logs:
+        assert logs.resting(VOL) is None              # a day later it is tried again
+
+
+def test_daily_run_leaves_a_resting_card_alone(daily, monkeypatch):
+    monkeypatch.setattr(ca, "resting_until", lambda data_dir, volume, now=None: time.time() + 3600)
+    _run_daily(daily)
+    assert daily.installs == []
+    assert not any(e[0] == "mount" for e in daily.system.events)
+    assert daily.mail.card_mail() == []

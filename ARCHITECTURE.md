@@ -146,6 +146,19 @@ only take the card lock.
   first ": ", reader names and counts left out, "could not be unmounted" as one more step), because
   such a card fails for a different reason each time ("target is busy", "Timeout was reached", an
   I/O error, "not a mountable filesystem").
+- **The card's message is the only one about it.** A job's ERRORs while it handled a card become
+  problems of that card (`Card.take_errors`), so they go out in its "check it" / "do NOT remove"
+  message and the job sends no `processing_error`, `navdata_update_failed`, `firmware_update_failed`
+  or `navdata_updated` of its own about that card (`CardRun.unreported`). Scheduled runs therefore
+  also mail a card when they found problems. With `card_safe_to_remove` turned off in
+  `notifications.events` the jobs send their own messages as before (`card_messages_on`).
+- **Failing cards rest.** A card whose visits failed `FAILING_RUNS` (3) times within a day is left
+  alone by the unattended jobs until a day after the last failure (`CardRun.resting`); the message
+  for the third failure says so and suggests replacing the card. Commands typed by hand still go
+  ahead. Each reader reset restarts the jobs, so without this a dead card is retried all day.
+- **Boot.** Cards already in a reader at boot start their jobs early. The units wait for
+  `udisks2.service` and `polkit.service`, and a mount polkit refuses (`NotAuthorizedCanObtain`, its
+  rule for the service user not loaded yet) is retried like a udisks timeout.
 - **Killed jobs.** Every unit has `ExecStopPost=-avcardtool cards release-abandoned`, which unmounts
   cards whose jobs are all gone and sends the email they could not.
 - **Dry run** changes nothing: it only undoes a read-only mount it made itself and records no state.

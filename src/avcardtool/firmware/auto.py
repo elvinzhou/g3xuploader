@@ -237,6 +237,10 @@ def _run(cfg, device: Optional[Path], log: logging.Logger, notify_manager, issue
     # Sent once the card is unmounted: events, and (serial, product key) confirm requests.
     written: list = []
     for card in run.free_first(cards):
+        resting = run.resting((card.volume_id or "").strip())
+        if resting:
+            log.info(f"Firmware: skipping {card.device_path}: {resting}")
+            continue
         used = run.card(card.device_path, (card.volume_id or "").strip())
         try:
             with used.access(issues) as access:

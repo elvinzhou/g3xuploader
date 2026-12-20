@@ -55,6 +55,7 @@ PARTNER_WAIT = 30.0                   # how long the first insert job waits for 
 REPEAT_QUIET = 600.0                  # see _is_repeat()
 REPEAT_MAX = 3600.0
 REPEAT_BAD_WINDOW = 86400.0           # see _recent_bad()
+FAILING_RUNS = 3                      # failed visits within REPEAT_BAD_WINDOW: see CardRun.resting()
 UNMOUNT_STEP = "The card could not be unmounted"
 
 JOB_LOGS = "logs"
@@ -656,6 +657,22 @@ class CardRun:
             card.expected_id = expected_id
         return card
 
+    def resting(self, volume: Optional[str]) -> Optional[str]:
+        """
+        Why unattended jobs leave this card alone for now, or None.
+
+        A card that failed FAILING_RUNS times within a day (a failing card resets its reader,
+        and every reset starts the jobs again) is left alone until a day after the last of
+        them; its message said so. A command typed by hand always goes ahead.
+        """
+        if self.trigger == "manual" or not volume:
+            return None
+        until = resting_until(self.data_dir, volume)
+        if until is None:
+            return None
+        return (f"it failed {FAILING_RUNS} times within a day; left alone until "
+                f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(until))}")
+
     def free_first(self, infos) -> Iterator[Any]:
         """Yield cards (anything with ``device_path``), those in use by another job last."""
         busy = []
@@ -882,6 +899,24 @@ def _recent_bad(last: Dict[str, Any], now: float) -> Dict[str, float]:
             if isinstance(v, (int, float)) and 0 <= now - v < REPEAT_BAD_WINDOW}
 
 
+def _failed_runs(last: Dict[str, Any], now: float) -> List[float]:
+    """When the visits of this card in the last REPEAT_BAD_WINDOW failed."""
+    return [t for t in last.get("failed_runs", []) if 0 <= now - t < REPEAT_BAD_WINDOW]
+
+
+def resting_until(data_dir, volume: str, now: Optional[float] = None) -> Optional[float]:
+    """Until when unattended jobs leave the card with this volume ID alone (None: they don't)."""
+    now = time.time() if now is None else now
+    try:
+        with _json_state(_cards_dir(data_dir) / "messages") as memory:
+            failed = _failed_runs(memory.get(volume) or {}, now)
+    except (OSError, ValueError):
+        return None
+    if len(failed) < FAILING_RUNS:
+        return None
+    return failed[-1] + REPEAT_BAD_WINDOW
+
+
 def _conclude_card(card: Card):
     """
     No job is left on this card (its .jobs lock is held exclusively): make sure it is
@@ -929,6 +964,11 @@ def _conclude_card(card: Card):
         last = memory.get(key) or {}
         reader = reader_timeouts(device)
         bad_news = bool(problems or error)
+        failed = _failed_runs(last, now) + ([now] if bad_news else [])
+        if len(failed) == FAILING_RUNS:
+            problems.append(f"This card failed {FAILING_RUNS} times within a day. It will be left alone "
+                            f"for a day and then tried again; if it keeps failing, replace it")
+        last = memory[key] = {**last, "failed_runs": failed}
         steps = {failure_step(p) for p in problems} | ({UNMOUNT_STEP} if error else set())
         recent = _recent_bad(last, now) if bad_news else {}
         new_bad_news = bad_news and not steps <= set(recent)
@@ -968,4 +1008,4 @@ def _conclude_card(card: Card):
         size=first("size"), volume_id=first("volume"), done=[d for r in reports for d in r["done"]],
         problems=problems, unmount_error=error, exchanged=bool(error) and card.exchanged)
     return event, key, {"sent": now, "last": now, "problems": bool(problems), "unsafe": bool(error),
-                        "bad": recent, **_reader_record(reader)}
+                        "bad": recent, "failed_runs": failed, **_reader_record(reader)}

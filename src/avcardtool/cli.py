@@ -576,6 +576,11 @@ def _auto_process_card(ctx, device: Path, service: tuple, skip_uploads: bool, fo
 
     with CardRun(data_dir, JOB_LOGS, log, device, dry_run=cfg.system.dry_run,
                  notifier=lambda: _notification_manager(cfg)) as run:
+        from avcardtool.core.card_access import device_info
+        resting = run.resting(device_info(device).get("uuid"))
+        if resting:
+            log.info(f"Leaving {device} alone: {resting}")
+            return
         card = run.card(device)
         staging = data_dir / "cards" / "staging" / f"{device.name}-{run.token}"
         try:
@@ -3049,6 +3054,10 @@ def _navdata_auto_update_impl(ctx, device: Optional[Path], run) -> None:
     issues: list = []  # (severity, message) pairs collected for end-of-run summary
 
     for card in run.free_first(cards):
+        resting = run.resting((card.volume_id or "").strip())
+        if resting:
+            _log.info(f"Skipping {card.device_path}: {resting}")
+            continue
         used = run.card(card.device_path, (card.volume_id or "").strip())
         since = len(issues)
         try:
