@@ -309,16 +309,34 @@ class TestNotificationManager:
         now[0] += 900
         # the same failure, after a reader reset gave the card another name: held back
         assert manager.notify(ev.build_processing_error_event(io.format("sdi1"))) == []
-        # a different failure still goes out
-        other = ev.build_processing_error_event("Could not read SD card /dev/sdg1: Timeout was reached")
-        assert manager.notify(other)[0].success
-        # firmware and navdata failures are filtered the same way
-        fw = [("ERROR", "Firmware step failed for /dev/sdg1: [Errno 5] Input/output error")]
-        assert manager.notify(ev.build_firmware_update_failed_event(fw))[0].success
-        assert manager.notify(ev.build_firmware_update_failed_event(fw)) == []
+        # the same step failing for another reason (a failing card rarely fails the same way)
+        other = ev.build_processing_error_event("Could not read SD card /dev/sdg1: Failed to mount "
+                                                "/dev/sdg1: udisksctl: Timeout was reached")
+        assert manager.notify(other) == []
+        # firmware and navdata failures are filtered the same way, one step at a time
+        busy = "could not unmount /dev/sdi1: Failed to unmount /media/pi/1234-ABCD: target is busy"
+        eio = "Firmware step failed for /dev/sdi1: [Errno 5] Input/output error"
+        assert manager.notify(ev.build_firmware_update_failed_event([("ERROR", eio)]))[0].success
+        assert manager.notify(ev.build_firmware_update_failed_event(
+            [("ERROR", eio.replace("[Errno 5] Input/output error", "Timeout was reached"))])) == []
+        # ...but a step that has not failed yet goes out, and with it the known one
+        sent = manager.notify(ev.build_firmware_update_failed_event([("ERROR", busy), ("ERROR", eio)]))
+        assert sent[0].success
+        assert manager.notify(ev.build_firmware_update_failed_event([("ERROR", busy)])) == []
         # still failing a day later: sent again
         now[0] += manager_mod.REPEAT_WINDOW
         assert manager.notify(ev.build_processing_error_event(io.format("sdg1")))[0].success
+
+    def test_failure_step_leaves_out_the_reason_reader_names_and_counts(self):
+        from avcardtool.notifications.base import failure_step
+        assert failure_step("The flight logs could not be read: [Errno 5] Input/output error: '/x'") \
+            == failure_step("The flight logs could not be read: Failed to mount /dev/sdi1: not mountable") \
+            == "The flight logs could not be read"
+        assert failure_step("The database/firmware job stopped unexpectedly.") \
+            == "The database/firmware job stopped unexpectedly"
+        assert failure_step("could not unmount /dev/sdg1: busy") == failure_step("could not unmount /dev/sdi1: x")
+        assert failure_step("3 flight log(s) could not be read") == failure_step("12 flight log(s) could not be read")
+        assert failure_step("Firmware step failed for /dev/sdi1: x") != failure_step("Navdata update failed for /dev/sdi1: x")
 
     def test_good_news_and_forced_events_are_never_held_back(self, tmp_path, fake_backend_registry):
         manager = make_manager(tmp_path)

@@ -567,13 +567,20 @@ def _auto_process_card(ctx, device: Path, service: tuple, skip_uploads: bool, fo
     def fail(message: str) -> None:
         click.echo(f"Error: {message}", err=True)
         manager = _notification_manager(cfg)
-        if manager:
+        # The card's own message tells it (a problem of the card)
+        from avcardtool.core.card_access import card_messages_on
+        if manager and not card_messages_on(manager, cfg.system.dry_run):
             from avcardtool.notifications.events import build_processing_error_event
             manager.notify(build_processing_error_event(f"Could not read SD card {device}: {message}"))
         sys.exit(1)
 
     with CardRun(data_dir, JOB_LOGS, log, device, dry_run=cfg.system.dry_run,
                  notifier=lambda: _notification_manager(cfg)) as run:
+        from avcardtool.core.card_access import device_info
+        resting = run.resting(device_info(device).get("uuid"))
+        if resting:
+            log.info(f"Leaving {device} alone: {resting}")
+            return
         card = run.card(device)
         staging = data_dir / "cards" / "staging" / f"{device.name}-{run.token}"
         try:
@@ -2798,11 +2805,19 @@ def navdata_install(ctx, sd_card: Optional[Path], from_dir: Optional[Path], yes:
     # Write cycle tracking file for auto-update
     # ---------------------------------------------------------------
     # .navdata_cycles.json lets 'navdata auto-update' know what is already
-    # on the card so it can skip databases that are already current.
+    # on the card so it can skip databases that are already current. An install
+    # usually writes only some of the card's databases: keep the others' entries,
+    # or the next run thinks they are missing and writes them all again.
     if installed_files:
         try:
             import datetime as _dt3
             cycle_map = {}
+            try:
+                old_cycles = json.loads((sd_card / ".navdata_cycles.json").read_text()).get("cycles")
+                if isinstance(old_cycles, dict):
+                    cycle_map.update(old_cycles)
+            except (OSError, ValueError, AttributeError):
+                pass
             for entry in entries:
                 avdb_type = entry.get("avdb_type", "")
                 issue_name = entry.get("issue_name", "")
@@ -2956,6 +2971,7 @@ def _navdata_auto_update_impl(ctx, device: Optional[Path], run) -> None:
     from avcardtool.navdata.garmin.auth import GarminAuth, GarminAPIError
     from avcardtool.navdata.garmin.api import FlyGarminAPI
     from avcardtool.navdata.garmin.taw_parser import TAWParser
+    from avcardtool.core.card_access import card_messages_on
     from avcardtool.navdata.sdcard import SDCardDetector
     from avcardtool.notifications.events import (
         build_garmin_auth_expired_event,
@@ -3038,7 +3054,12 @@ def _navdata_auto_update_impl(ctx, device: Optional[Path], run) -> None:
     issues: list = []  # (severity, message) pairs collected for end-of-run summary
 
     for card in run.free_first(cards):
+        resting = run.resting((card.volume_id or "").strip())
+        if resting:
+            _log.info(f"Skipping {card.device_path}: {resting}")
+            continue
         used = run.card(card.device_path, (card.volume_id or "").strip())
+        since = len(issues)
         try:
             blocked = _navdata_block_reason(cfg, card.volume_id)
             if blocked:
@@ -3480,7 +3501,7 @@ def _navdata_auto_update_impl(ctx, device: Optional[Path], run) -> None:
                         f"{entry['avdb_type']} {entry['issue_name']} installed"
                         + (f" (takes effect {str(info['effective_at'])[:10]})"
                            if info.get("upcoming") and info.get("effective_at") else ""))
-            if install_ok and notify_manager:
+            if install_ok and notify_manager and not card_messages_on(notify_manager, dry_run):
                 notify_manager.notify(build_navdata_updated_event(
                     card_serial=card_serial,
                     avionics=target_dev.name,
@@ -3495,10 +3516,15 @@ def _navdata_auto_update_impl(ctx, device: Optional[Path], run) -> None:
             _log.exception(msg)
             issues.append(("ERROR", msg))
             used.problem(msg)
+        finally:
+            used.take_errors(issues, since)
 
     # ---------------------------------------------------------------
     # End-of-run summary
     # ---------------------------------------------------------------
+    # Each card gets one message when the run is done with it, telling what was installed
+    # and what failed: only what no card's message tells goes out as a failure message.
+    card_mail = card_messages_on(notify_manager, dry_run)
     if issues:
         _log.error("=" * 60)
         _log.error("NAVDATA UPDATE COMPLETED WITH ISSUES (%d):", len(issues))
@@ -3507,8 +3533,9 @@ def _navdata_auto_update_impl(ctx, device: Optional[Path], run) -> None:
         _log.error("=" * 60)
         # WARNINGs alone don't warrant an alert; they ride along when an
         # ERROR fires the event.
-        if notify_manager and any(sev == "ERROR" for sev, _ in issues):
-            notify_manager.notify(build_navdata_update_failed_event(issues))
+        unreported = run.unreported(issues) if card_mail else issues
+        if notify_manager and any(sev == "ERROR" for sev, _ in unreported):
+            notify_manager.notify(build_navdata_update_failed_event(unreported))
     else:
         _log.info("Navdata dry run completed." if dry_run else "Navdata update completed successfully.")
 

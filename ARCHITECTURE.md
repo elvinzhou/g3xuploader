@@ -93,8 +93,8 @@ published, the card in the reader is updated overnight and a
 `navdata_updated` email announces it. Failures — most importantly an
 expired Garmin login, which would otherwise stop updates silently —
 produce ERROR notifications (auth alerts rate-limited to one per 24h). Flight log, navdata and
-firmware failures that repeat word for word (reader names aside) are sent once a day
-(`REPEAT_SUPPRESSED_EVENTS` in `notifications/manager.py`). Before it talks to flyGarmin the run waits
+firmware failures are sent once a day per failed step (`REPEAT_SUPPRESSED_EVENTS` in
+`notifications/manager.py`; the step is the message up to its first ": ", see `failure_step`). Before it talks to flyGarmin the run waits
 up to `network_wait_seconds` for Garmin's hosts to resolve, as the flight log job does for its upload
 services, so a card read at boot does not fail on DNS. The firmware step runs at the end of the same run.
 
@@ -135,12 +135,30 @@ only take the card lock.
   the same card is not sent when the reader's count of timed-out commands (SCSI `iotmo_cnt`) has
   risen since the last message: the reader hung on the card and reset, and the card never left it,
   however long ago that was. Without such a count, a repeat within 10 minutes of the last one
-  (`REPEAT_QUIET`, at most an hour of such repeats) is not sent. A re-insert after a quiet spell,
-  or any new problem, is announced. Bad news (problems, or a card that could not be unmounted) is
-  sent once per card and then once a day (`REPEAT_BAD_WINDOW`) while it stays the same and nothing
-  new was done: a failing card left in a reader at an unattended hangar is read again on every
-  reader reset and would otherwise send the same "check it" or "do NOT remove" every few minutes.
-  Reader names (`sdg1`, `sdi1`) are left out of that comparison, since a reset can rename the card.
+  (`REPEAT_QUIET`, at most an hour of such repeats) is not sent. Beyond that, a card that is read
+  again (a reset, a re-insert, or a failing card that read fine this time) but had nothing done to
+  it is announced at most once a day, unless the last message said "do NOT remove". A card that
+  was written to, had logs read or databases updated, or has a new problem is always announced. Bad news (problems, or a card that could not be unmounted) is
+  sent once per card and then once a day (`REPEAT_BAD_WINDOW`) while nothing new was done and
+  every step that failed was already reported: a failing card left in a reader at an unattended
+  hangar is read again on every reader reset and would otherwise send a "check it" or "do NOT remove"
+  every few minutes. Steps, not whole messages, are compared (`failure_step`: the text before the
+  first ": ", reader names and counts left out, "could not be unmounted" as one more step), because
+  such a card fails for a different reason each time ("target is busy", "Timeout was reached", an
+  I/O error, "not a mountable filesystem").
+- **The card's message is the only one about it.** A job's ERRORs while it handled a card become
+  problems of that card (`Card.take_errors`), so they go out in its "check it" / "do NOT remove"
+  message and the job sends no `processing_error`, `navdata_update_failed`, `firmware_update_failed`
+  or `navdata_updated` of its own about that card (`CardRun.unreported`). Scheduled runs therefore
+  also mail a card when they found problems. With `card_safe_to_remove` turned off in
+  `notifications.events` the jobs send their own messages as before (`card_messages_on`).
+- **Failing cards rest.** A card whose visits failed `FAILING_RUNS` (3) times within a day is left
+  alone by the unattended jobs until a day after the last failure (`CardRun.resting`); the message
+  for the third failure says so and suggests replacing the card. Commands typed by hand still go
+  ahead. Each reader reset restarts the jobs, so without this a dead card is retried all day.
+- **Boot.** Cards already in a reader at boot start their jobs early. The units wait for
+  `udisks2.service` and `polkit.service`, and a mount polkit refuses (`NotAuthorizedCanObtain`, its
+  rule for the service user not loaded yet) is retried like a udisks timeout.
 - **Killed jobs.** Every unit has `ExecStopPost=-avcardtool cards release-abandoned`, which unmounts
   cards whose jobs are all gone and sends the email they could not.
 - **Dry run** changes nothing: it only undoes a read-only mount it made itself and records no state.

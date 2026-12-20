@@ -10,7 +10,7 @@ import shutil
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-from avcardtool.core.card_access import JOB_NAVDATA, CardAccess, CardRun
+from avcardtool.core.card_access import JOB_NAVDATA, CardAccess, CardRun, card_messages_on
 from avcardtool.core.config import FirmwareConfig
 from avcardtool.core.utils import _is_mounted_readonly, resolve_device_mount_point
 from avcardtool.firmware import cycle
@@ -168,10 +168,12 @@ def run_firmware_auto_update(cfg, device: Optional[Path], log: logging.Logger,
     ``run``: the calling command's CardRun; without one this is a command of its own.
     """
     issues: List[Issue] = []
+    used_run = run
     try:
         if run is None:
-            with CardRun(cfg.system.data_dir, JOB_NAVDATA, log, device, dry_run=cfg.system.dry_run,
-                         notifier=lambda: notify_manager) as own_run:
+            used_run = CardRun(cfg.system.data_dir, JOB_NAVDATA, log, device, dry_run=cfg.system.dry_run,
+                               notifier=lambda: notify_manager)
+            with used_run as own_run:
                 _run(cfg, device, log, notify_manager, issues, restored or set(), own_run)
         else:
             _run(cfg, device, log, notify_manager, issues, restored or set(), run)
@@ -180,9 +182,13 @@ def run_firmware_auto_update(cfg, device: Optional[Path], log: logging.Logger,
         issues.append(("ERROR", f"Unexpected firmware error: {e}"))
 
     try:
-        if issues and notify_manager and any(sev == "ERROR" for sev, _ in issues):
+        # A card's problems go out in that card's own message
+        unreported = (used_run.unreported(issues)
+                      if used_run is not None and card_messages_on(notify_manager, cfg.system.dry_run)
+                      else issues)
+        if unreported and notify_manager and any(sev == "ERROR" for sev, _ in unreported):
             from avcardtool.notifications.events import build_firmware_update_failed_event
-            notify_manager.notify(build_firmware_update_failed_event(issues))
+            notify_manager.notify(build_firmware_update_failed_event(unreported))
     except Exception:
         log.exception("Could not send the firmware failure notification")
     return issues
@@ -231,6 +237,10 @@ def _run(cfg, device: Optional[Path], log: logging.Logger, notify_manager, issue
     # Sent once the card is unmounted: events, and (serial, product key) confirm requests.
     written: list = []
     for card in run.free_first(cards):
+        resting = run.resting((card.volume_id or "").strip())
+        if resting:
+            log.info(f"Firmware: skipping {card.device_path}: {resting}")
+            continue
         used = run.card(card.device_path, (card.volume_id or "").strip())
         try:
             with used.access(issues) as access:

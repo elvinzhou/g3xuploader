@@ -45,14 +45,18 @@ MANAGED_ROOTS = ("/media/", "/run/media/")
 LOCK_WAIT = 3600.0                    # longest wait for another job to finish with a card
 FINAL_LOCK_WAIT = 60.0
 UNMOUNT_RETRY_DELAYS = (1, 2, 4, 8)   # seconds before each further attempt
-MOUNT_RETRY_DELAYS = (2, 5)           # after a udisks timeout or a device it cannot find yet
-# udisksctl errors seen with resetting readers; anything else is not worth retrying.
+MOUNT_RETRY_DELAYS = (2, 5, 10)       # after a udisks timeout or a device it cannot find yet
+# udisksctl errors seen with resetting readers, and polkit refusing a mount while it is
+# still starting at boot (its rule for the service user isn't loaded yet); anything else
+# is not worth retrying.
 TRANSIENT_MOUNT_ERRORS = ("Timeout was reached", "Error connecting to the udisks daemon",
-                          "Error looking up object for device")
+                          "Error looking up object for device", "NotAuthorizedCanObtain")
 PARTNER_WAIT = 30.0                   # how long the first insert job waits for the other to start
 REPEAT_QUIET = 600.0                  # see _is_repeat()
 REPEAT_MAX = 3600.0
 REPEAT_BAD_WINDOW = 86400.0           # see _recent_bad()
+FAILING_RUNS = 3                      # failed visits within REPEAT_BAD_WINDOW: see CardRun.resting()
+UNMOUNT_STEP = "The card could not be unmounted"
 
 JOB_LOGS = "logs"
 JOB_NAVDATA = "navdata"
@@ -339,6 +343,16 @@ class Card:
         """Something the user should know before using the card."""
         if message not in self.problems:
             self.problems.append(message)
+
+    def take_errors(self, issues: list, since: int = 0) -> None:
+        """
+        Make the ERRORs ``issues`` gained since index ``since``, while this card was being
+        handled, problems of this card: its own message then tells them, and the job sends
+        no failure message of its own about the same thing.
+        """
+        for severity, message in issues[since:]:
+            if severity == "ERROR" and not message.startswith("could not unmount"):
+                self.problem(message)
 
     # -- registration ----------------------------------------------------
 
@@ -643,6 +657,22 @@ class CardRun:
             card.expected_id = expected_id
         return card
 
+    def resting(self, volume: Optional[str]) -> Optional[str]:
+        """
+        Why unattended jobs leave this card alone for now, or None.
+
+        A card that failed FAILING_RUNS times within a day (a failing card resets its reader,
+        and every reset starts the jobs again) is left alone until a day after the last of
+        them; its message said so. A command typed by hand always goes ahead.
+        """
+        if self.trigger == "manual" or not volume:
+            return None
+        until = resting_until(self.data_dir, volume)
+        if until is None:
+            return None
+        return (f"it failed {FAILING_RUNS} times within a day; left alone until "
+                f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(until))}")
+
     def free_first(self, infos) -> Iterator[Any]:
         """Yield cards (anything with ``device_path``), those in use by another job last."""
         busy = []
@@ -749,6 +779,20 @@ class CardRun:
                     return
             time.sleep(min(0.5, PARTNER_WAIT / 10))
 
+    def unreported(self, issues: list) -> list:
+        """
+        The ``issues`` no card's message will carry: problems of a card in this run, and its
+        unmount errors, go out with that card ("safe to remove" or "do NOT remove").
+        """
+        if self.dry_run:
+            return list(issues)
+        problems = {p for card in self.cards.values() for p in card.problems}
+        devices = [str(card.device) for card in self.cards.values()]
+        return [(severity, message) for severity, message in issues
+                if message not in problems
+                and not (message.startswith("could not unmount")
+                         and any(d in message for d in devices))]
+
     def _send(self, event, key: str, record: Dict[str, Any]) -> None:
         try:
             manager = self.notifier() if self.notifier else None
@@ -759,6 +803,16 @@ class CardRun:
                     memory[key] = record
         except Exception:
             self.log.exception("Could not send the card message")
+
+
+def card_messages_on(manager, dry_run: bool) -> bool:
+    """
+    True when each card handled by an unattended job gets its own message at the end
+    ("safe to remove", "check it" or "do NOT remove") listing what was done and what failed.
+    The job then sends no message of its own about that card.
+    """
+    return bool(manager is not None and not dry_run
+                and getattr(manager, "active", False) and manager.event_enabled("card_safe_to_remove"))
 
 
 def release_abandoned(data_dir, log: logging.Logger, notifier: Optional[Callable[[], Any]] = None) -> int:
@@ -828,12 +882,15 @@ def _is_repeat(last: Dict[str, Any], problems: bool, now: float, reset: bool = F
 
 def _recent_bad(last: Dict[str, Any], now: float) -> Dict[str, float]:
     """
-    The bad news already sent about this card in the last REPEAT_BAD_WINDOW: fingerprint -> when.
+    The bad news already sent about this card in the last REPEAT_BAD_WINDOW: step -> when.
 
-    A failing card left in a reader that keeps resetting is read again every 10-30 minutes,
-    fails the same way and would send the same "check it" or "do NOT remove" message each
-    time, at a hangar where nobody can take it out. The same bad news, when nothing new was
-    done, is sent once a day; different bad news, or good news, is sent at once.
+    A failing card left in a reader that keeps resetting is read again every 10-30 minutes
+    and fails again, at a hangar where nobody can take it out, each time in other words
+    ("target is busy", "Timeout was reached", an I/O error, "not a mountable filesystem").
+    Bad news is therefore compared by the steps that failed (failure_step), with "could not
+    be unmounted" as one more step: when nothing new was done and every step was already
+    reported for this card in the last day, no message. A step that has not failed in the
+    last day, or good news, is sent at once.
     """
     bad = last.get("bad")
     if not isinstance(bad, dict):
@@ -842,12 +899,30 @@ def _recent_bad(last: Dict[str, Any], now: float) -> Dict[str, float]:
             if isinstance(v, (int, float)) and 0 <= now - v < REPEAT_BAD_WINDOW}
 
 
+def _failed_runs(last: Dict[str, Any], now: float) -> List[float]:
+    """When the visits of this card in the last REPEAT_BAD_WINDOW failed."""
+    return [t for t in last.get("failed_runs", []) if 0 <= now - t < REPEAT_BAD_WINDOW]
+
+
+def resting_until(data_dir, volume: str, now: Optional[float] = None) -> Optional[float]:
+    """Until when unattended jobs leave the card with this volume ID alone (None: they don't)."""
+    now = time.time() if now is None else now
+    try:
+        with _json_state(_cards_dir(data_dir) / "messages") as memory:
+            failed = _failed_runs(memory.get(volume) or {}, now)
+    except (OSError, ValueError):
+        return None
+    if len(failed) < FAILING_RUNS:
+        return None
+    return failed[-1] + REPEAT_BAD_WINDOW
+
+
 def _conclude_card(card: Card):
     """
     No job is left on this card (its .jobs lock is held exclusively): make sure it is
     unmounted, take all reports, and decide what to tell the user.
     """
-    from avcardtool.notifications.base import repeat_fingerprint
+    from avcardtool.notifications.base import failure_step
     from avcardtool.notifications.events import build_card_removal_event
 
     run, device = card.run, card.device
@@ -889,16 +964,21 @@ def _conclude_card(card: Card):
         last = memory.get(key) or {}
         reader = reader_timeouts(device)
         bad_news = bool(problems or error)
-        fingerprint = repeat_fingerprint(*sorted(set(problems)), error or "")
+        failed = _failed_runs(last, now) + ([now] if bad_news else [])
+        if len(failed) == FAILING_RUNS:
+            problems.append(f"This card failed {FAILING_RUNS} times within a day. It will be left alone "
+                            f"for a day and then tried again; if it keeps failing, replace it")
+        last = memory[key] = {**last, "failed_runs": failed}
+        steps = {failure_step(p) for p in problems} | ({UNMOUNT_STEP} if error else set())
         recent = _recent_bad(last, now) if bad_news else {}
-        new_bad_news = bad_news and fingerprint not in recent
+        new_bad_news = bad_news and not steps <= set(recent)
         if not error:
             if on_system_disk(device) or list_mounts(device):
                 return None     # the Pi's own disk, or mounted by the user: not ours to announce
             if media_sequence(device) != card.insert:
                 run.log.info(f"{device}: the card is already gone, no message")
                 return None
-            if scheduled and not wrote and not last.get("unsafe"):
+            if scheduled and not wrote and not problems and not last.get("unsafe"):
                 return None
             reset = _reader_was_reset(last, reader)
             if not worked and not new_bad_news and _is_repeat(last, bool(problems), now, reset):
@@ -906,17 +986,26 @@ def _conclude_card(card: Card):
                              f"{' (the reader reset)' if reset else ''}, no message")
                 memory[key] = {**last, "last": now, **_reader_record(reader)}
                 return None
+            if (not worked and not bad_news and last.get("sent") and not last.get("unsafe")
+                    and 0 <= now - last["sent"] < REPEAT_BAD_WINDOW):
+                # Read again (a reader reset, a re-insert, or a card that failed and then read
+                # fine), but nothing was done to it: at an unattended hangar this says nothing
+                # new. Once a day at most; after a "do NOT remove", always.
+                run.log.info(f"{device}: same card again, nothing was done to it since the last "
+                             f"message, no message")
+                memory[key] = {**last, "last": now, **_reader_record(reader)}
+                return None
         if bad_news and not worked and not new_bad_news:
-            run.log.info(f"{device}: same card, same problems as a message sent in the last "
+            run.log.info(f"{device}: same card, same failed steps as messages sent in the last "
                          f"{REPEAT_BAD_WINDOW / 3600:.0f}h and nothing new was done, no message")
             memory[key] = {**last, "last": now, **_reader_record(reader)}
             return None
         if bad_news:
-            recent[fingerprint] = now
+            recent.update(dict.fromkeys(steps, now))
 
     event = build_card_removal_event(
         device=str(device), avionics=first("avionics"), aircraft=first("aircraft"), label=first("label"),
         size=first("size"), volume_id=first("volume"), done=[d for r in reports for d in r["done"]],
         problems=problems, unmount_error=error, exchanged=bool(error) and card.exchanged)
     return event, key, {"sent": now, "last": now, "problems": bool(problems), "unsafe": bool(error),
-                        "bad": recent, **_reader_record(reader)}
+                        "bad": recent, "failed_runs": failed, **_reader_record(reader)}

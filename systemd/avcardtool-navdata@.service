@@ -5,7 +5,7 @@ Documentation=https://github.com/elvinzhou/g3xuploader
 BindsTo=dev-%i.device
 After=dev-%i.device
 # udisks2 typically auto-mounts FAT32 cards; wait for it before we start
-After=udisks2.service
+After=udisks2.service polkit.service
 
 [Service]
 Type=oneshot

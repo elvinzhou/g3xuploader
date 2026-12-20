@@ -23,7 +23,7 @@ from avcardtool.notifications.base import (
     NotificationEvent,
     NotificationResult,
     Severity,
-    repeat_fingerprint,
+    failure_step,
 )
 from avcardtool.notifications.log_context import build_log_details
 
@@ -37,10 +37,11 @@ _RETRY_DELAYS = (2.0, 4.0)
 # the user re-authenticates.
 RATE_LIMITED_EVENTS = {"garmin_auth_expired": 86400.0}
 
-# Failures that are sent once and then held back while they repeat word for word (reader
-# names aside) for REPEAT_WINDOW seconds. A failing card left in a reader at an unattended
-# hangar is read again every time the reader resets, and fails the same way each time; a
-# different failure, or the same one a day later, is still sent.
+# Failures that are sent once and then held back for REPEAT_WINDOW seconds while every step
+# they report has already been reported (see failure_step: which step failed, not why). A
+# failing card left in a reader at an unattended hangar is read again every time the reader
+# resets and fails again, each time with other words; that card's own message (card_access)
+# says so once a day too. A step that has not failed in the last day is still sent at once.
 REPEAT_SUPPRESSED_EVENTS = {"processing_error", "navdata_update_failed", "firmware_update_failed"}
 REPEAT_WINDOW = 86400.0
 
@@ -246,17 +247,28 @@ class NotificationManager:
             logger.warning(f"Could not persist notification state: {e}")
 
     @staticmethod
-    def _fingerprint(event: NotificationEvent) -> str:
-        return repeat_fingerprint(event.event_type, event.title, event.body)
+    def _steps(event: NotificationEvent) -> List[str]:
+        """The steps a failure event reports, keyed by its type (one per error it lists)."""
+        data = event.data or {}
+        if isinstance(data.get("errors"), list) and data["errors"]:
+            messages = [str(m) for m in data["errors"]]
+        elif data.get("message"):
+            messages = [str(data["message"])]
+        else:
+            messages = [event.body]
+        return sorted({f"{event.event_type}|{failure_step(m)}" for m in messages})
 
     def _repeated(self, event: NotificationEvent) -> bool:
         if event.event_type not in REPEAT_SUPPRESSED_EVENTS:
             return False
-        last = self._load_state().get("repeats", {}).get(self._fingerprint(event))
-        try:
-            return bool(last) and 0 <= time.time() - float(last) < REPEAT_WINDOW
-        except (TypeError, ValueError):
-            return False
+        repeats = self._load_state().get("repeats", {})
+        now = time.time()
+
+        def recent(step: str) -> bool:
+            last = repeats.get(step)
+            return isinstance(last, (int, float)) and 0 <= now - last < REPEAT_WINDOW
+
+        return all(recent(step) for step in self._steps(event))
 
     def _record_repeat(self, event: NotificationEvent) -> None:
         if event.event_type not in REPEAT_SUPPRESSED_EVENTS:
@@ -266,7 +278,8 @@ class NotificationManager:
             state = self._load_state()
             repeats = {k: v for k, v in state.get("repeats", {}).items()
                        if isinstance(v, (int, float)) and 0 <= now - v < REPEAT_WINDOW}
-            repeats[self._fingerprint(event)] = now
+            for step in self._steps(event):
+                repeats[step] = now
             state["repeats"] = repeats
             self.state_dir.mkdir(parents=True, exist_ok=True)
             self.state_path.write_text(json.dumps(state, indent=2))
