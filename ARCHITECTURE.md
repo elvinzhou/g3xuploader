@@ -430,8 +430,11 @@ device whose unlock lists nothing (G3X) installs exactly as before.
   `jg600a-*`, header 0x01F2, on a 0x0402 card) is only installed if its unlock
   brought licenses. Without licenses such a file is left out when the issue also lists a
   TAW for the card's own family (G3X Touch 2612 lists `jg3xtva-*` and `jg3xa-*`, header
-  0x02EA); if nothing for the card is left the run reports an error
-  (`_drop_foreign_taws`, `_missing_licenses_message`).
+  0x02EA). When the issue has no TAW for the card's own family, Garmin's list is trusted if the
+  unlock answered without licenses (G3X Touch 2613 lists only `jg3xa-us-2613.taw`): the file is
+  installed and signed with the card's avionics type, as any other TAW. Only when the unlock
+  failed does the run report an error (`_drop_foreign_taws`, `_missing_licenses_message`). Not yet
+  compared with a GADM-written 2613 card: check the display after the first such install.
 
 ### Where TAW regions go
 

@@ -1355,15 +1355,21 @@ def navdata_download(ctx, aircraft: int, device: Optional[int], series: Optional
             unlock_codes: list = []
             license_entries: list = []
             unlock_files: dict = {}
+            unlocked = False
             try:
                 license_entries, unlock_files, unlock_codes = _unlock_for_install(
                     api, s.series_id, target.name, dev.device_id,
                     series_dir / "licenses", output_dir)
+                unlocked = True
                 click.echo("    Unlocked."
                            + (f" Fetched {len(license_entries)} license file(s)." if license_entries else ""))
             except Exception as e:
                 click.echo(f"    Warning: unlock failed ({e}) — attempting download anyway.")
-            all_files, dropped = _drop_foreign_taws(all_files, mismatched, license_entries)
+            all_files, dropped = _drop_foreign_taws(all_files, mismatched, license_entries, unlocked)
+            if mismatched and not dropped and not license_entries:
+                click.echo("    Note: Garmin lists only " + ", ".join(
+                    f"{f.file_name} (header type 0x{t:04X})" for f, t in mismatched)
+                    + " for this device; installing it as Garmin sends it")
             if not all_files:
                 click.echo("    " + _missing_licenses_message(
                     f"{avdb.name} {target.name}", dev.name, mismatched), err=True)
@@ -1918,14 +1924,18 @@ def _taw_header_mismatches(api, files: list, target_db_type: Optional[int]) -> l
     return out
 
 
-def _drop_foreign_taws(files: list, mismatched: list, license_entries: list) -> tuple:
+def _drop_foreign_taws(files: list, mismatched: list, license_entries: list,
+                       unlocked: bool = False) -> tuple:
     """
     The files to install for one issue, given its header mismatches: (files, dropped).
 
-    A TAW for another avionics family is installed only with the unlock's license
-    files (a GTN's 'jg600a-*'). Without them it is left out when the issue still
-    has a TAW for the card's own family: Garmin's 2612 list for a G3X Touch has
-    both 'jg3xtva-*' (the card's) and 'jg3xa-*' (header 0x02EA). dropped is []
+    A TAW for another avionics family is installed with the unlock's license files
+    (a GTN's 'jg600a-*'). Without them it is left out when the issue still has a TAW
+    for the card's own family: Garmin's 2612 list for a G3X Touch has both
+    'jg3xtva-*' (the card's) and 'jg3xa-*' (header 0x02EA). When the issue has no
+    TAW for the card's family, Garmin's list is trusted if the unlock answered
+    (``unlocked``) without asking for licenses: G3X Touch 2613 lists only
+    'jg3xa-us-2613.taw'. If the unlock failed, nothing is installed. dropped is []
     when nothing is left out; files is [] when no TAW for this card remains.
     """
     if not mismatched or license_entries:
@@ -1933,7 +1943,7 @@ def _drop_foreign_taws(files: list, mismatched: list, license_entries: list) -> 
     foreign = {id(f) for f, _t in mismatched}
     keep = [f for f in files if id(f) not in foreign]
     if not any(f.file_name.lower().endswith(".taw") for f in keep):
-        return [], mismatched
+        return (files, []) if unlocked else ([], mismatched)
     return keep, mismatched
 
 
@@ -2073,7 +2083,9 @@ def _manifest_entries_from_cache(api, cache_dir: Path, card_dir: Path, state: di
             card_dir / str(series.series_id) / issue.name / "licenses", card_dir)
     except Exception as e:
         unlock_error = e
-    if not license_entries and target_db_type is not None:
+    # A cached file for another family was kept only because Garmin listed nothing else
+    # (_drop_foreign_taws): it still installs while the unlock answers without licenses.
+    if not license_entries and target_db_type is not None and unlock_error is not None:
         for fe in cached_files:
             if fe.get("taw_database_type") is None:
                 continue
@@ -3313,17 +3325,24 @@ def _navdata_auto_update_impl(ctx, device: Optional[Path], run) -> None:
 
                 license_entries: list = []
                 unlock_files: dict = {}
+                unlocked = False
                 try:
                     license_entries, unlock_files, _codes = _unlock_for_install(
                         api, s.series_id, issue.name, target_dev.device_id,
                         card_dir / str(s.series_id) / issue.name / "licenses", card_dir)
+                    unlocked = True
                     if license_entries:
                         _log.info(f"  Fetched {len(license_entries)} license file(s)")
                 except Exception as e:
                     msg = f"Unlock failed for {cache_key}: {e}"
                     _log.warning(f"  {msg}")
                     issues.append(("WARNING", msg))
-                card_files, dropped = _drop_foreign_taws(card_files, mismatched, license_entries)
+                card_files, dropped = _drop_foreign_taws(card_files, mismatched, license_entries, unlocked)
+                if mismatched and not dropped and not license_entries:
+                    _log.warning("  Garmin lists only " + ", ".join(
+                        f"{f.file_name} (header type 0x{t:04X})" for f, t in mismatched)
+                        + f" for {target_dev.name} and the unlock asked for no licenses: "
+                          f"installing it as Garmin sends it")
                 for f, t in (dropped if card_files else []):
                     _log.info(f"  Skipping {f.file_name}: header type 0x{t:04X} is another "
                               f"avionics family (this card is 0x{target_db_type:04X})")
@@ -4091,15 +4110,21 @@ def navdata_update(ctx, device: Optional[Path], aircraft: int, yes: bool):
 
             license_entries: list = []
             unlock_files: dict = {}
+            unlocked = False
             try:
                 license_entries, unlock_files, _codes = _unlock_for_install(
                     api, s.series_id, issue.name, target_dev.device_id,
                     card_dir / str(s.series_id) / issue.name / "licenses", card_dir)
+                unlocked = True
                 click.echo("    Unlocked."
                            + (f" Fetched {len(license_entries)} license file(s)." if license_entries else ""))
             except Exception as e:
                 click.echo(f"    Warning: unlock failed ({e}) — attempting download anyway.", err=True)
-            dl_files, dropped = _drop_foreign_taws(dl_files, mismatched, license_entries)
+            dl_files, dropped = _drop_foreign_taws(dl_files, mismatched, license_entries, unlocked)
+            if mismatched and not dropped and not license_entries:
+                click.echo("    Note: Garmin lists only " + ", ".join(
+                    f"{f.file_name} (header type 0x{t:04X})" for f, t in mismatched)
+                    + " for this device; installing it as Garmin sends it")
             for f, t in (dropped if dl_files else []):
                 click.echo(f"    Skipping {f.file_name}: header type 0x{t:04X} is another avionics family")
             if not dl_files:

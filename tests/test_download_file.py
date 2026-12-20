@@ -321,11 +321,23 @@ def test_foreign_taw_is_dropped_when_the_cards_own_taw_is_listed():
     assert files == [own, jnx] and dropped == [(foreign, G3X_OTHER)]
 
 
-def test_only_foreign_taws_and_no_licenses_installs_nothing():
-    """A GTN's jg600a without .sff licenses stays an error."""
+def test_only_foreign_taws_and_no_licenses_installs_nothing_if_the_unlock_failed():
+    """A GTN's jg600a without .sff licenses stays an error when the unlock did not answer."""
     nav = _taw_file("jg600a-us-2611.taw")
     files, dropped = _drop_foreign_taws([nav], [(nav, G600)], [])
     assert files == [] and dropped == [(nav, G600)]
+
+
+def test_only_foreign_taws_are_installed_when_the_unlock_asks_no_licenses():
+    """G3X Touch 2613 lists only jg3xa (header 0x02EA): trust Garmin's list."""
+    nav = _taw_file("jg3xa-us-2613.taw")
+    assert _drop_foreign_taws([nav], [(nav, 0x02EA)], [], unlocked=True) == ([nav], [])
+
+
+def test_own_family_taw_still_wins_over_a_foreign_one():
+    own, other = _taw_file("jg3xtva-us-2612.taw"), _taw_file("jg3xa-us-2612.taw")
+    assert _drop_foreign_taws([own, other], [(other, 0x02EA)], [], unlocked=True) == (
+        [own], [(other, 0x02EA)])
 
 
 def test_licenses_keep_every_file():
