@@ -343,6 +343,16 @@ class Card:
         if message not in self.problems:
             self.problems.append(message)
 
+    def take_errors(self, issues: list, since: int = 0) -> None:
+        """
+        Make the ERRORs ``issues`` gained since index ``since``, while this card was being
+        handled, problems of this card: its own message then tells them, and the job sends
+        no failure message of its own about the same thing.
+        """
+        for severity, message in issues[since:]:
+            if severity == "ERROR" and not message.startswith("could not unmount"):
+                self.problem(message)
+
     # -- registration ----------------------------------------------------
 
     def _state(self):
@@ -752,6 +762,20 @@ class CardRun:
                     return
             time.sleep(min(0.5, PARTNER_WAIT / 10))
 
+    def unreported(self, issues: list) -> list:
+        """
+        The ``issues`` no card's message will carry: problems of a card in this run, and its
+        unmount errors, go out with that card ("safe to remove" or "do NOT remove").
+        """
+        if self.dry_run:
+            return list(issues)
+        problems = {p for card in self.cards.values() for p in card.problems}
+        devices = [str(card.device) for card in self.cards.values()]
+        return [(severity, message) for severity, message in issues
+                if message not in problems
+                and not (message.startswith("could not unmount")
+                         and any(d in message for d in devices))]
+
     def _send(self, event, key: str, record: Dict[str, Any]) -> None:
         try:
             manager = self.notifier() if self.notifier else None
@@ -762,6 +786,16 @@ class CardRun:
                     memory[key] = record
         except Exception:
             self.log.exception("Could not send the card message")
+
+
+def card_messages_on(manager, dry_run: bool) -> bool:
+    """
+    True when each card handled by an unattended job gets its own message at the end
+    ("safe to remove", "check it" or "do NOT remove") listing what was done and what failed.
+    The job then sends no message of its own about that card.
+    """
+    return bool(manager is not None and not dry_run
+                and getattr(manager, "active", False) and manager.event_enabled("card_safe_to_remove"))
 
 
 def release_abandoned(data_dir, log: logging.Logger, notifier: Optional[Callable[[], Any]] = None) -> int:
@@ -904,7 +938,7 @@ def _conclude_card(card: Card):
             if media_sequence(device) != card.insert:
                 run.log.info(f"{device}: the card is already gone, no message")
                 return None
-            if scheduled and not wrote and not last.get("unsafe"):
+            if scheduled and not wrote and not problems and not last.get("unsafe"):
                 return None
             reset = _reader_was_reset(last, reader)
             if not worked and not new_bad_news and _is_repeat(last, bool(problems), now, reset):

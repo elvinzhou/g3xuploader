@@ -41,8 +41,14 @@ VOL, OTHER_VOL = "1234-ABCD", "5678-EF01"
 class Mail:
     """Notification manager that records into the fake system's timeline."""
 
+    active = True
+
     def __init__(self, system, fail=False):
         self.system, self.fail, self.events = system, fail, []
+        self.disabled = set()
+
+    def event_enabled(self, event_type):
+        return event_type not in self.disabled
 
     def notify(self, event, force=False):
         self.system.events.append(("mail", event.event_type))
@@ -485,8 +491,9 @@ def test_a_mount_polkit_refuses_while_it_starts_at_boot_is_retried(tmp_path, sys
     ("nothing written", None),
     ("wrote", "card_safe_to_remove"),
     ("busy", "card_do_not_remove"),
+    ("problem", "card_safe_to_remove"),
 ])
-def test_daily_run_mails_only_when_it_wrote_or_could_not_unmount(tmp_path, sysm, case, expected):
+def test_daily_run_mails_only_when_it_wrote_failed_or_could_not_unmount(tmp_path, sysm, case, expected):
     sysm.add(DEV, card_dir(tmp_path), uuid=VOL, mounted=None)
     if case == "busy":
         sysm.unmount_busy[DEV] = 1000
@@ -496,6 +503,8 @@ def test_daily_run_mails_only_when_it_wrote_or_could_not_unmount(tmp_path, sysm,
             access.inspect()
             if case == "wrote":
                 access.writable()
+            if case == "problem":
+                access.card.problem("Navigation Data 2613 not installed")
     assert [e.event_type for e in mail.card_mail()] == ([expected] if expected else [])
 
 
@@ -938,3 +947,27 @@ def test_daily_run_nothing_is_mounted_during_the_download(daily):
     daily.api.download_file.side_effect = download
     _run_daily(daily)
     assert states == [False]
+
+
+def test_daily_run_sends_one_message_per_card_with_what_was_done(daily):
+    _run_daily(daily)
+    types = [e.event_type for e in daily.mail.events]
+    assert types.count("card_safe_to_remove") == 1
+    assert "navdata_updated" not in types                  # told in the card's message
+
+
+def test_a_navdata_failure_on_a_card_is_told_in_the_cards_message_only(daily):
+    daily.api.download_file.side_effect = OSError("connection reset")
+    _run_daily(daily)
+    types = [e.event_type for e in daily.mail.events]
+    assert "navdata_update_failed" not in types
+    [event] = daily.mail.card_mail()
+    assert "connection reset" in event.body
+
+
+def test_without_card_messages_the_job_still_sends_its_own(daily):
+    daily.mail.disabled = {"card_safe_to_remove"}
+    daily.api.download_file.side_effect = OSError("connection reset")
+    _run_daily(daily)
+    failed = [e for e in daily.mail.events if e.event_type == "navdata_update_failed"]
+    assert failed and "connection reset" in failed[0].body
