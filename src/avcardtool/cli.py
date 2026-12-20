@@ -2798,11 +2798,19 @@ def navdata_install(ctx, sd_card: Optional[Path], from_dir: Optional[Path], yes:
     # Write cycle tracking file for auto-update
     # ---------------------------------------------------------------
     # .navdata_cycles.json lets 'navdata auto-update' know what is already
-    # on the card so it can skip databases that are already current.
+    # on the card so it can skip databases that are already current. An install
+    # usually writes only some of the card's databases: keep the others' entries,
+    # or the next run thinks they are missing and writes them all again.
     if installed_files:
         try:
             import datetime as _dt3
             cycle_map = {}
+            try:
+                old_cycles = json.loads((sd_card / ".navdata_cycles.json").read_text()).get("cycles")
+                if isinstance(old_cycles, dict):
+                    cycle_map.update(old_cycles)
+            except (OSError, ValueError, AttributeError):
+                pass
             for entry in entries:
                 avdb_type = entry.get("avdb_type", "")
                 issue_name = entry.get("issue_name", "")

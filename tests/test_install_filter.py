@@ -75,6 +75,8 @@ def test_install_end_to_end(tmp_path):
     (card / "Garmin/GarminDevice.xml").write_bytes(device_xml)
     (card / ".gadm.meta").write_text(json.dumps({"id": "abc", "garminAccount": "Elvin Zhou",
                                                   "gadmAvionicsName": "G3X Touch"}))
+    (card / ".navdata_cycles.json").write_text(json.dumps({"cycles": {
+        "SafeTaxi": {"issue": "26S7", "series_id": 9}, "Terrain": {"issue": "20T0", "series_id": 1}}}))
 
     cfg = tmp_path / "config.json"
     cfg.write_text(json.dumps({"system": {"data_dir": str(tmp_path / "data"),
@@ -101,6 +103,10 @@ def test_install_end_to_end(tmp_path):
     meta = json.loads((card / ".gadm.meta").read_text())
     assert meta["garminAccount"] == "Elvin Zhou" and meta["id"] == "abc"
     assert meta["gadmLastInstalled"].endswith("GMT+0000 (Coordinated Universal Time)")
+    # The installed-database list keeps what this install didn't touch
+    cycles = json.loads((card / ".navdata_cycles.json").read_text())["cycles"]
+    assert cycles["SafeTaxi"] == {"issue": "26S7", "series_id": 9}
+    assert cycles["Terrain"]["issue"] == "2610"
 
 
 def test_install_refuses_when_nothing_matches(tmp_path):
