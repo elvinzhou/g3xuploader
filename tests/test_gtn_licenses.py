@@ -296,12 +296,22 @@ def test_cache_hit_refetches_licenses_and_region_paths(tmp_path):
         "ldr_sys/avtn_db.bin": 0, "ldr_sys/nav_db2.bin": 14}
 
 
-def test_cache_hit_foreign_family_without_licenses_is_an_error(tmp_path):
+def test_cache_hit_foreign_family_when_the_unlock_fails_is_an_error(tmp_path):
     cache, card_dir, state = _cached(tmp_path, G600, [(0x01, b"a")])
     api = mock.Mock()
     api.unlock.side_effect = RuntimeError("403")
     entries, err = _call(api, cache, card_dir, state)
     assert entries == [] and "needs license files" in err
+
+
+def test_cache_hit_foreign_family_the_unlock_asks_no_licenses_for_is_installed(tmp_path):
+    """G3X Touch 2613: Garmin lists only a 0x02EA file and its unlock brings no licenses."""
+    cache, card_dir, state = _cached(tmp_path, G600, [(0x01, b"a")])
+    api = mock.Mock()
+    api.unlock.return_value = G3X_UNLOCK
+    api.download_unlock_files.return_value = []
+    entries, err = _call(api, cache, card_dir, state)
+    assert err is None and len(entries) == 1 and entries[0]["taw_database_type"] == GTN
 
 
 def test_cache_hit_g3x_style_has_no_licenses_and_no_overrides(tmp_path):
