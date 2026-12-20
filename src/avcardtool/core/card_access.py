@@ -45,10 +45,12 @@ MANAGED_ROOTS = ("/media/", "/run/media/")
 LOCK_WAIT = 3600.0                    # longest wait for another job to finish with a card
 FINAL_LOCK_WAIT = 60.0
 UNMOUNT_RETRY_DELAYS = (1, 2, 4, 8)   # seconds before each further attempt
-MOUNT_RETRY_DELAYS = (2, 5)           # after a udisks timeout or a device it cannot find yet
-# udisksctl errors seen with resetting readers; anything else is not worth retrying.
+MOUNT_RETRY_DELAYS = (2, 5, 10)       # after a udisks timeout or a device it cannot find yet
+# udisksctl errors seen with resetting readers, and polkit refusing a mount while it is
+# still starting at boot (its rule for the service user isn't loaded yet); anything else
+# is not worth retrying.
 TRANSIENT_MOUNT_ERRORS = ("Timeout was reached", "Error connecting to the udisks daemon",
-                          "Error looking up object for device")
+                          "Error looking up object for device", "NotAuthorizedCanObtain")
 PARTNER_WAIT = 30.0                   # how long the first insert job waits for the other to start
 REPEAT_QUIET = 600.0                  # see _is_repeat()
 REPEAT_MAX = 3600.0

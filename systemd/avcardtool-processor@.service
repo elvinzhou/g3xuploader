@@ -3,6 +3,9 @@ Description=AVCardTool Processor for %i
 Documentation=https://github.com/elvinzhou/g3xuploader
 BindsTo=dev-%i.device
 After=dev-%i.device
+# Cards already in a reader at boot start this job early: wait for udisks2 and for
+# polkit (its rule lets the service user mount) or the mount is refused.
+After=udisks2.service polkit.service
 
 [Service]
 Type=oneshot

@@ -463,6 +463,20 @@ def test_udisks_timeouts_are_retried_other_errors_are_not(tmp_path, sysm, monkey
     assert not any(c[0] == "mount" for c in sysm.calls)  # and never mount(8) as a fallback
 
 
+def test_a_mount_polkit_refuses_while_it_starts_at_boot_is_retried(tmp_path, sysm, monkeypatch):
+    monkeypatch.setattr(ca, "MOUNT_RETRY_DELAYS", (0, 0, 0))
+    sysm.add(DEV, card_dir(tmp_path), uuid=VOL, mounted=None)
+    refused = ("Error creating textual authentication agent: Error opening current controlling "
+               "terminal for the process (`/dev/tty'): No such device or address "
+               "(polkit-error-quark, 0)\nError mounting /dev/sdb1: GDBus.Error:org.freedesktop."
+               "UDisks2.Error.NotAuthorizedCanObtain: Not authorized to perform operation")
+    sysm.mount_fail[DEV] = [refused, refused]
+    with job(tmp_path) as run:
+        with run.card(DEV, VOL).access() as access:
+            access.inspect()
+    assert ("mount", DEV, True) in sysm.events
+
+
 # ---------------------------------------------------------------------------
 # The email
 # ---------------------------------------------------------------------------
